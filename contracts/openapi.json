@@ -1863,9 +1863,25 @@
     },
     "/api/tickets/bulk-assign": {
       "post": {
-        "description": "Atomically bulk-assigns multiple operations tickets to a designated internal staff agent.\nRestricted to internal staff (Lead, EscalationManager, Agent). Requesters receive 403.\nEmits outbox events and audit logs for each modified ticket.",
+        "description": "Atomically bulk-assigns multiple operations tickets to a designated internal staff agent.\nRestricted to internal staff (Lead, EscalationManager, Agent). Requesters receive 403.\nEmits outbox events and audit logs for each modified ticket.\nSupports idempotent execution via Idempotency-Key.",
         "operationId": "bulk_assign_tickets_api_tickets_bulk_assign_post",
         "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          },
           {
             "in": "header",
             "name": "Authorization",
@@ -1934,9 +1950,25 @@
     },
     "/api/tickets/bulk-status": {
       "post": {
-        "description": "Bulk updates status across multiple tickets.\nEnforces ALLOWED_STATUS_TRANSITIONS per ticket.\nReports succeeded count and detailed reasons for skipped/invalid transitions.",
+        "description": "Bulk updates status across multiple tickets.\nEnforces ALLOWED_STATUS_TRANSITIONS per ticket.\nReports succeeded count and detailed reasons for skipped/invalid transitions.\nSupports idempotent execution via Idempotency-Key.",
         "operationId": "bulk_update_status_api_tickets_bulk_status_post",
         "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          },
           {
             "in": "header",
             "name": "Authorization",

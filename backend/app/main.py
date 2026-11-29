@@ -849,6 +849,7 @@ def list_tickets(
 @app.post("/api/tickets", status_code=status.HTTP_201_CREATED)
 def create_ticket(
     payload: TicketCreateSchema,
+    response: Response,
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -881,6 +882,7 @@ def create_ticket(
                         status_code=status.HTTP_409_CONFLICT,
                         detail="Conflict: Idempotency-Key was already used with a different request payload."
                     )
+                response.headers["Idempotent-Replay"] = "true"
                 return json.loads(existing_record.response_json)
 
     # 1. Strict agency determination
@@ -1783,6 +1785,8 @@ def transfer_ticket(
 @app.post("/api/tickets/bulk-assign")
 def bulk_assign_tickets(
     payload: BulkAssignRequestSchema,
+    response: Response,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -1790,9 +1794,29 @@ def bulk_assign_tickets(
     Atomically bulk-assigns multiple operations tickets to a designated internal staff agent.
     Restricted to internal staff (Lead, EscalationManager, Agent). Requesters receive 403.
     Emits outbox events and audit logs for each modified ticket.
+    Supports idempotent execution via Idempotency-Key.
     """
     if current_user.role == "Requester":
         raise HTTPException(status_code=403, detail="Forbidden: Requesters cannot bulk-assign tickets")
+
+    payload_hash = hashlib.sha256(payload.model_dump_json().encode("utf-8")).hexdigest()
+    if idempotency_key:
+        record_id = f"{current_user.id}:bulk-assign:{idempotency_key}"
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=IDEMPOTENCY_TTL_HOURS)
+        existing_record = db.query(IdempotencyRecord).filter(IdempotencyRecord.id == record_id).first()
+        if existing_record:
+            rec_created = to_utc_aware(existing_record.created_at)
+            if rec_created and rec_created < cutoff:
+                db.delete(existing_record)
+                db.commit()
+            else:
+                if existing_record.request_hash and existing_record.request_hash != payload_hash:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Conflict: Idempotency-Key was already used with a different request payload."
+                    )
+                response.headers["Idempotent-Replay"] = "true"
+                return json.loads(existing_record.response_json)
 
     target_agent = db.query(User).filter(User.id == payload.agent_id).first()
     if not target_agent or target_agent.role not in ["Agent", "Lead", "EscalationManager"]:
@@ -1833,9 +1857,7 @@ def bulk_assign_tickets(
         )
         assigned_ids.append(ticket.id)
 
-    db.commit()
-
-    return {
+    result_data = {
         "status": "success",
         "total_requested": len(payload.ticket_ids),
         "total_assigned": len(assigned_ids),
@@ -1843,10 +1865,27 @@ def bulk_assign_tickets(
         "assigned_ticket_ids": assigned_ids
     }
 
+    if idempotency_key:
+        idem_entry = IdempotencyRecord(
+            id=f"{current_user.id}:bulk-assign:{idempotency_key}",
+            user_id=current_user.id,
+            key=idempotency_key,
+            ticket_id=assigned_ids[0] if assigned_ids else "",
+            response_json=json.dumps(result_data),
+            request_hash=payload_hash
+        )
+        db.add(idem_entry)
+
+    db.commit()
+
+    return result_data
+
 
 @app.post("/api/tickets/bulk-status")
 def bulk_update_status(
     payload: BulkStatusUpdateSchema,
+    response: Response,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -1854,9 +1893,29 @@ def bulk_update_status(
     Bulk updates status across multiple tickets.
     Enforces ALLOWED_STATUS_TRANSITIONS per ticket.
     Reports succeeded count and detailed reasons for skipped/invalid transitions.
+    Supports idempotent execution via Idempotency-Key.
     """
     if current_user.role == "Requester":
         raise HTTPException(status_code=403, detail="Forbidden: Requesters cannot update ticket status")
+
+    payload_hash = hashlib.sha256(payload.model_dump_json().encode("utf-8")).hexdigest()
+    if idempotency_key:
+        record_id = f"{current_user.id}:bulk-status:{idempotency_key}"
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=IDEMPOTENCY_TTL_HOURS)
+        existing_record = db.query(IdempotencyRecord).filter(IdempotencyRecord.id == record_id).first()
+        if existing_record:
+            rec_created = to_utc_aware(existing_record.created_at)
+            if rec_created and rec_created < cutoff:
+                db.delete(existing_record)
+                db.commit()
+            else:
+                if existing_record.request_hash and existing_record.request_hash != payload_hash:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Conflict: Idempotency-Key was already used with a different request payload."
+                    )
+                response.headers["Idempotent-Replay"] = "true"
+                return json.loads(existing_record.response_json)
 
     tickets = db.query(Ticket).filter(Ticket.id.in_(payload.ticket_ids)).all()
     if not tickets:
@@ -1901,9 +1960,7 @@ def bulk_update_status(
         )
         succeeded.append(ticket.id)
 
-    db.commit()
-
-    return {
+    result_data = {
         "status": "partial_success" if failed else "success",
         "total_requested": len(payload.ticket_ids),
         "total_succeeded": len(succeeded),
@@ -1912,6 +1969,21 @@ def bulk_update_status(
         "succeeded_ticket_ids": succeeded,
         "failed_details": failed
     }
+
+    if idempotency_key:
+        idem_entry = IdempotencyRecord(
+            id=f"{current_user.id}:bulk-status:{idempotency_key}",
+            user_id=current_user.id,
+            key=idempotency_key,
+            ticket_id=succeeded[0] if succeeded else (payload.ticket_ids[0] if payload.ticket_ids else ""),
+            response_json=json.dumps(result_data),
+            request_hash=payload_hash
+        )
+        db.add(idem_entry)
+
+    db.commit()
+
+    return result_data
 
 
 # ============================================================================

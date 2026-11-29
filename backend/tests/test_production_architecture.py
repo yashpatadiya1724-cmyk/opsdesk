@@ -1,9 +1,10 @@
 import pytest
 import json
 import asyncio
+from datetime import datetime, timedelta, timezone
 from fastapi import status
 from backend.app.events import get_broadcaster, Subscriber
-from backend.app.models import Ticket, User, EventOutbox, AuditLog
+from backend.app.models import Ticket, User, EventOutbox, AuditLog, IdempotencyRecord
 
 
 def test_sse_event_stream_greeting_and_disconnect(client):
@@ -474,5 +475,166 @@ def test_dead_letter_retry_all(client, db_session):
     reloaded_e2 = db_session.query(EventOutbox).filter(EventOutbox.id == "EVT-TEST-BULK-DLQ-2").first()
     assert reloaded_e1.status == "pending"
     assert reloaded_e2.status == "pending"
+
+
+def test_ticket_creation_idempotency_replay_header(client, db_session):
+    """
+    Verifies that POST /api/tickets returns:
+    - 201 Created without Idempotent-Replay on initial request.
+    - Cached response and Idempotent-Replay: true on replay with same key & payload.
+    - 409 Conflict when the same key is reused with modified payload.
+    """
+    idem_key = "IDEM-TEST-CREATE-HEADER-01"
+    payload = {
+        "agency_id": "AGY-001",
+        "tboh_id": "TBOH-IDEM-01",
+        "title": "Idempotent Replay Test",
+        "description": "Testing replay headers and deduplication",
+        "priority": "Medium",
+        "check_in_date": "2026-12-01T12:00:00Z",
+        "lcd_date": "2026-11-30T12:00:00Z",
+        "first_message": "Initial customer note"
+    }
+    headers = {"X-User-Id": "USR-101", "Idempotency-Key": idem_key}
+
+    # Initial request -> 201 Created
+    res1 = client.post("/api/tickets", json=payload, headers=headers)
+    assert res1.status_code == status.HTTP_201_CREATED
+    assert "Idempotent-Replay" not in res1.headers
+    tck_id = res1.json()["id"]
+
+    # Replay request -> returns cached response with Idempotent-Replay: true
+    res2 = client.post("/api/tickets", json=payload, headers=headers)
+    assert res2.status_code in [status.HTTP_200_OK, status.HTTP_201_CREATED]
+    assert res2.headers.get("Idempotent-Replay") == "true"
+    assert res2.json()["id"] == tck_id
+
+    # Conflict request with modified payload
+    alt_payload = dict(payload)
+    alt_payload["title"] = "Different Title Reusing Key"
+    res3 = client.post("/api/tickets", json=alt_payload, headers=headers)
+    assert res3.status_code == status.HTTP_409_CONFLICT
+
+
+def test_bulk_assign_idempotency_and_replay_header(client, db_session):
+    """
+    Verifies that POST /api/tickets/bulk-assign supports Idempotency-Key:
+    - Replay returns Idempotent-Replay: true and avoids duplicate audits/outbox events.
+    - Payload alteration returns 409 Conflict.
+    """
+    tickets = db_session.query(Ticket).limit(2).all()
+    assert len(tickets) >= 2
+    tck_ids = [t.id for t in tickets]
+
+    idem_key = "IDEM-TEST-BULK-ASSIGN-01"
+    headers = {"X-User-Id": "USR-104", "Idempotency-Key": idem_key}
+    payload = {
+        "ticket_ids": tck_ids,
+        "agent_id": "USR-101",
+        "note": "Bulk assigning with idempotency guarantee"
+    }
+
+    # Record baseline audits & outbox events count
+    initial_audits = db_session.query(AuditLog).count()
+    initial_events = db_session.query(EventOutbox).count()
+
+    # Initial execution
+    res1 = client.post("/api/tickets/bulk-assign", json=payload, headers=headers)
+    assert res1.status_code == status.HTTP_200_OK
+    assert "Idempotent-Replay" not in res1.headers
+    data1 = res1.json()
+    assert data1["status"] == "success"
+    assert data1["total_assigned"] == len(tck_ids)
+
+    post_audits = db_session.query(AuditLog).count()
+    post_events = db_session.query(EventOutbox).count()
+    assert post_audits > initial_audits
+
+    # Idempotent replay
+    res2 = client.post("/api/tickets/bulk-assign", json=payload, headers=headers)
+    assert res2.status_code == status.HTTP_200_OK
+    assert res2.headers.get("Idempotent-Replay") == "true"
+    data2 = res2.json()
+    assert data2["total_assigned"] == data1["total_assigned"]
+
+    # Assert no additional audit or outbox entries created during replay
+    assert db_session.query(AuditLog).count() == post_audits
+    assert db_session.query(EventOutbox).count() == post_events
+
+    # Altered payload -> 409 Conflict
+    alt_payload = dict(payload)
+    alt_payload["agent_id"] = "USR-102"
+    res3 = client.post("/api/tickets/bulk-assign", json=alt_payload, headers=headers)
+    assert res3.status_code == status.HTTP_409_CONFLICT
+
+
+def test_bulk_status_idempotency_and_replay_header(client, db_session):
+    """
+    Verifies that POST /api/tickets/bulk-status supports Idempotency-Key:
+    - Replay returns Idempotent-Replay: true and avoids duplicate audits/outbox events.
+    - Payload alteration returns 409 Conflict.
+    """
+    # Create test tickets in Open status
+    now = datetime.now(timezone.utc)
+    t1 = Ticket(
+        id="TCK-IDEM-STAT-1",
+        agency_id="AGY-001",
+        tboh_id="TBOH-STAT-1",
+        title="Status Idem 1",
+        description="Testing bulk status idempotency",
+        priority="Medium",
+        status="Open",
+        check_in_date=now + timedelta(days=2),
+        queue_score=10.0
+    )
+    t2 = Ticket(
+        id="TCK-IDEM-STAT-2",
+        agency_id="AGY-001",
+        tboh_id="TBOH-STAT-2",
+        title="Status Idem 2",
+        description="Testing bulk status idempotency",
+        priority="Medium",
+        status="Open",
+        check_in_date=now + timedelta(days=3),
+        queue_score=12.0
+    )
+    db_session.add_all([t1, t2])
+    db_session.commit()
+
+    idem_key = "IDEM-TEST-BULK-STATUS-01"
+    headers = {"X-User-Id": "USR-104", "Idempotency-Key": idem_key}
+    payload = {
+        "ticket_ids": ["TCK-IDEM-STAT-1", "TCK-IDEM-STAT-2"],
+        "status": "Pending"
+    }
+
+    initial_audits = db_session.query(AuditLog).count()
+
+    # Initial request
+    res1 = client.post("/api/tickets/bulk-status", json=payload, headers=headers)
+    assert res1.status_code == status.HTTP_200_OK
+    assert "Idempotent-Replay" not in res1.headers
+    data1 = res1.json()
+    assert data1["total_succeeded"] == 2
+
+    post_audits = db_session.query(AuditLog).count()
+    assert post_audits > initial_audits
+
+    # Replay request
+    res2 = client.post("/api/tickets/bulk-status", json=payload, headers=headers)
+    assert res2.status_code == status.HTTP_200_OK
+    assert res2.headers.get("Idempotent-Replay") == "true"
+    data2 = res2.json()
+    assert data2["total_succeeded"] == 2
+
+    # Verify no new audits created
+    assert db_session.query(AuditLog).count() == post_audits
+
+    # Conflict on altered payload
+    alt_payload = dict(payload)
+    alt_payload["status"] = "Resolved"
+    res3 = client.post("/api/tickets/bulk-status", json=alt_payload, headers=headers)
+    assert res3.status_code == status.HTTP_409_CONFLICT
+
 
 
