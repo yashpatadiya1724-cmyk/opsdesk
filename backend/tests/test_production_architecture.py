@@ -195,11 +195,12 @@ def test_prometheus_metrics_endpoint(client):
     assert "opsdesk_sse_subscribers_active" in body
     assert "opsdesk_db_pool_size" in body
     assert "opsdesk_uptime_seconds" in body
+    assert "opsdesk_outbox_events_total" in body
 
 
 def test_deep_readiness_probe(client):
     """
-    Verifies /ready returns structured JSON with DB status, pool stats, queue metrics, and uptime.
+    Verifies /ready returns structured JSON with DB status, pool stats, outbox state, queue metrics, and uptime.
     """
     res = client.get("/ready")
     assert res.status_code == status.HTTP_200_OK
@@ -207,10 +208,33 @@ def test_deep_readiness_probe(client):
     assert data["status"] == "ready"
     assert data["database"] == "connected"
     assert "database_pool" in data
+    assert "outbox" in data
+    assert "pending" in data["outbox"]
+    assert "dead_letter" in data["outbox"]
     assert "triage_queue" in data
     assert "unassigned_active" in data["triage_queue"]
     assert "uptime_seconds" in data
     assert data["uptime_seconds"] >= 0
+
+
+def test_request_id_propagation_and_ratelimit_headers(client):
+    """
+    Verifies enterprise edge headers:
+    1. X-Request-ID is generated and returned if omitted by client.
+    2. Client-provided X-Request-ID is preserved across request lifecycle.
+    3. RateLimit-Limit header is exposed on API responses.
+    """
+    # Auto-generated Request-ID
+    r1 = client.get("/api/tickets")
+    assert r1.status_code in [status.HTTP_200_OK, status.HTTP_401_UNAUTHORIZED]
+    assert "X-Request-ID" in r1.headers
+    assert len(r1.headers["X-Request-ID"]) > 10
+    assert "RateLimit-Limit" in r1.headers
+
+    # Preserved custom client trace ID
+    custom_trace = "trace-custom-correlation-9988"
+    r2 = client.get("/api/tickets", headers={"X-Request-ID": custom_trace})
+    assert r2.headers.get("X-Request-ID") == custom_trace
 
 
 def test_optimistic_concurrency_control_etag_and_if_match(client, db_session):

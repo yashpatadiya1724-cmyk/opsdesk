@@ -338,6 +338,9 @@ async def opsdesk_protection_middleware(request: Request, call_next):
             )
             headers = {
                 "Retry-After": "60",
+                "RateLimit-Limit": str(RATE_LIMIT_PER_MINUTE),
+                "RateLimit-Remaining": "0",
+                "RateLimit-Reset": str(RATE_LIMIT_WINDOW),
                 "X-Request-ID": request_id,
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
@@ -371,6 +374,7 @@ async def opsdesk_protection_middleware(request: Request, call_next):
 
     duration_ms = (time.time() - start_time) * 1000
     response.headers["X-Request-ID"] = request_id
+    response.headers["RateLimit-Limit"] = str(RATE_LIMIT_PER_MINUTE)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Frame-Options"] = "DENY"
@@ -430,6 +434,17 @@ def readiness_check(db: Session = Depends(get_db)):
             .scalar() or 0
         )
 
+        dead_letter_count = (
+            db.query(func.count(EventOutbox.id))
+            .filter(EventOutbox.status == "dead_letter")
+            .scalar() or 0
+        )
+        pending_outbox_count = (
+            db.query(func.count(EventOutbox.id))
+            .filter(EventOutbox.status == "pending")
+            .scalar() or 0
+        )
+
         return {
             "status": "ready",
             "database": "connected",
@@ -437,6 +452,10 @@ def readiness_check(db: Session = Depends(get_db)):
             "database_pool": pool_info,
             "rate_limiter": limiter_status,
             "active_subscribers": get_broadcaster().active_subscribers_count,
+            "outbox": {
+                "pending": pending_outbox_count,
+                "dead_letter": dead_letter_count
+            },
             "triage_queue": {
                 "unassigned_active": unassigned_count
             },
@@ -473,12 +492,25 @@ def prometheus_metrics(db: Session = Depends(get_db)):
     pool_checked_out = pool.checkedout() if pool and hasattr(pool, "checkedout") else 0
     pool_overflow = pool.overflow() if pool and hasattr(pool, "overflow") else 0
 
+    outbox_counts = (
+        db.query(EventOutbox.status, func.count(EventOutbox.id))
+        .group_by(EventOutbox.status)
+        .all()
+    )
+
     lines = [
         "# HELP opsdesk_tickets_total Gauge of tickets by status and agency",
         "# TYPE opsdesk_tickets_total gauge"
     ]
     for st, ag, cnt in status_counts:
         lines.append(f'opsdesk_tickets_total{{status="{st}",agency="{ag}"}} {cnt}')
+
+    lines.extend([
+        "# HELP opsdesk_outbox_events_total Gauge of transactional outbox events by status",
+        "# TYPE opsdesk_outbox_events_total gauge"
+    ])
+    for st, cnt in outbox_counts:
+        lines.append(f'opsdesk_outbox_events_total{{status="{st}"}} {cnt}')
 
     lines.extend([
         "# HELP opsdesk_triage_unassigned_total Gauge of unassigned active tickets in triage queue",
