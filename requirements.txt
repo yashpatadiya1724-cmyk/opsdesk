@@ -6,7 +6,7 @@ faker==40.54.0
 python-dotenv==1.2.4
 google-genai==3.3.0
 pytest==9.2.0
-httpx==0.28.1
+httpx==0.29.0
 alembic==1.20.1
 psycopg[binary]==3.3.9
 pyjwt==2.15.1
