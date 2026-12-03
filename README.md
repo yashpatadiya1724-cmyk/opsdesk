@@ -12,7 +12,7 @@ Designed specifically for travel consolidators, online travel agencies (OTAs), a
 
 [![OpsDesk Launch Video](docs/media/opsdesk-demo.jpg)](docs/media/opsdesk-demo.mp4)
 
-> [Watch the 20s OpsDesk Launch Video (MP4)](docs/media/opsdesk-demo.mp4)
+> [Watch the 20s OpsDesk Launch Video (MP4)](docs/media/opsdesk-demo.mp4) · [Watch the 5-Minute Story Walkthrough (MP4)](docs/media/opsdesk-story-5min.mp4)
 
 ---
 
