@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import hashlib
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, Depends, HTTPException, Query, Header, Request, Response, status
@@ -81,7 +82,16 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Next-Cursor", "X-Request-ID"],
+    expose_headers=[
+        "X-Next-Cursor",
+        "X-Request-ID",
+        "ETag",
+        "Idempotent-Replay",
+        "RateLimit-Limit",
+        "RateLimit-Remaining",
+        "RateLimit-Reset",
+        "Retry-After",
+    ],
 )
 
 
@@ -269,7 +279,6 @@ async def _score_refresher_worker():
             logger.warning(f"Error in score_refresher_worker: {exc}")
 
 
-@app.on_event("startup")
 async def on_app_startup():
     global _score_refresher_task
     validate_production_auth_settings()
@@ -289,7 +298,6 @@ async def on_app_startup():
             _score_refresher_task = asyncio.create_task(_score_refresher_worker())
 
 
-@app.on_event("shutdown")
 async def on_app_shutdown():
     global _score_refresher_task
     if _score_refresher_task and not _score_refresher_task.done():
@@ -298,6 +306,18 @@ async def on_app_shutdown():
             await _score_refresher_task
         except asyncio.CancelledError:
             pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await on_app_startup()
+    try:
+        yield
+    finally:
+        await on_app_shutdown()
+
+
+app.router.lifespan_context = lifespan
 
 @app.middleware("http")
 async def opsdesk_protection_middleware(request: Request, call_next):
@@ -368,9 +388,23 @@ async def opsdesk_protection_middleware(request: Request, call_next):
                 "path": request.url.path,
                 "duration_ms": round(duration_ms, 2),
                 "error": str(exc)
-            })
+            }),
+            exc_info=True
         )
-        raise exc
+        err_headers = {
+            "X-Request-ID": request_id,
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+        }
+        if request.url.path.startswith("/api/"):
+            err_headers["Cache-Control"] = "no-store"
+        return Response(
+            content=json.dumps({"detail": "Internal server error", "request_id": request_id}),
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            media_type="application/json",
+            headers=err_headers,
+        )
 
     duration_ms = (time.time() - start_time) * 1000
     response.headers["X-Request-ID"] = request_id

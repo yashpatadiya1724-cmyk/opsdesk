@@ -661,4 +661,60 @@ def test_bulk_status_idempotency_and_replay_header(client, db_session):
     assert res3.status_code == status.HTTP_409_CONFLICT
 
 
+def test_cors_exposes_enterprise_headers_and_lifespan_configured(client):
+    """
+    Verifies that CORS exposes operational headers (ETag, Idempotent-Replay, RateLimit-Limit,
+    X-Request-ID, X-Next-Cursor) and FastAPI uses modern lifespan context without on_event handlers.
+    """
+    from backend.app.main import app
+
+    assert len(app.router.on_startup) == 0
+    assert len(app.router.on_shutdown) == 0
+    assert app.router.lifespan_context is not None
+
+    preflight = client.options(
+        "/api/tickets",
+        headers={
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "Idempotency-Key, If-Match",
+        },
+    )
+    assert preflight.status_code == status.HTTP_200_OK
+    exposed = preflight.headers.get("access-control-expose-headers", "")
+    # Normal GET with Origin carries Access-Control-Expose-Headers
+    get_res = client.get("/health", headers={"Origin": "http://localhost:3000"})
+    exposed = get_res.headers.get("access-control-expose-headers", "")
+    for hdr in ["ETag", "Idempotent-Replay", "RateLimit-Limit", "X-Request-ID", "X-Next-Cursor"]:
+        assert hdr in exposed
+
+
+def test_structured_500_response_with_request_id(client, monkeypatch):
+    """
+    Verifies unhandled exceptions inside route handlers return structured JSON 500
+    with X-Request-ID correlation and no stack-trace/internal error leakage.
+    """
+    from backend.app import main as main_module
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("sensitive internal db connection string leaked")
+
+    monkeypatch.setattr(main_module, "suggest_ticket_intent", _boom)
+
+    trace_id = "trace-err-500-check"
+    res = client.post(
+        "/api/ai/suggest-intent",
+        json={"title": "Test", "description": "Trigger error"},
+        headers={"X-User-Id": "USR-101", "X-Request-ID": trace_id},
+    )
+    assert res.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+    assert res.headers.get("X-Request-ID") == trace_id
+    assert res.headers.get("X-Content-Type-Options") == "nosniff"
+    assert res.headers.get("Cache-Control") == "no-store"
+    body = res.json()
+    assert body["detail"] == "Internal server error"
+    assert body["request_id"] == trace_id
+    assert "sensitive internal" not in res.text
+
+
 
