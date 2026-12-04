@@ -93,6 +93,15 @@ class TicketCreateSchema(BaseModel):
 
 class TicketAssignSchema(BaseModel):
     agent_id: str = Field(..., min_length=1, max_length=100)
+    version: Optional[int] = Field(None, description="Expected ticket version for optimistic concurrency control")
+
+class BulkAssignRequestSchema(BaseModel):
+    ticket_ids: List[str] = Field(..., min_length=1, max_length=100)
+    agent_id: str = Field(..., min_length=1, max_length=100)
+
+class BulkStatusUpdateSchema(BaseModel):
+    ticket_ids: List[str] = Field(..., min_length=1, max_length=100)
+    status: VALID_TICKET_STATUSES
 
 class TicketStatusUpdateSchema(BaseModel):
     status: VALID_TICKET_STATUSES
@@ -149,6 +158,9 @@ class AgencySchema(BaseModel):
     country_code: str
     tier: Optional[str] = "standard"
 
+class AgencyTierUpdateSchema(BaseModel):
+    tier: str
+
 class TicketResponseSchema(BaseModel):
     id: str
     tboh_id: str
@@ -169,5 +181,29 @@ class LoginResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in: int
+
+class DeadLetterEventSchema(BaseModel):
+    id: str
+    event_type: str
+    ticket_id: str
+    agency_id: str
+    visibility: str
+    payload: Dict[str, Any]
+    created_at: datetime
+    delivered_at: Optional[datetime] = None
+    status: str
+    retry_count: int
+    last_error: Optional[str] = None
+
+class DeadLetterListResponseSchema(BaseModel):
+    events: List[DeadLetterEventSchema]
+    total: int
+
+class DeadLetterRetryResponseSchema(BaseModel):
+    id: str
+    status: str
+    retry_count: int
+    message: str
+
 
 

@@ -1,0 +1,233 @@
+{
+  "timestamp": "2026-11-22T20:52:04.199Z",
+  "standards": [
+    "wcag2a",
+    "wcag2aa",
+    "wcag21aa",
+    "wcag22aa"
+  ],
+  "summary": {
+    "totalScans": 16,
+    "passedScans": 16,
+    "failedScans": 0,
+    "totalViolations": 0,
+    "violationsByImpact": {
+      "critical": 0,
+      "serious": 0,
+      "moderate": 0,
+      "minor": 0
+    }
+  },
+  "scans": [
+    {
+      "page": "/login",
+      "theme": "light",
+      "viewport": {
+        "type": "desktop",
+        "width": 1280,
+        "height": 800
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 23,
+      "incompleteCount": 0
+    },
+    {
+      "page": "/login",
+      "theme": "dark",
+      "viewport": {
+        "type": "desktop",
+        "width": 1280,
+        "height": 800
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 23,
+      "incompleteCount": 0
+    },
+    {
+      "page": "/login",
+      "theme": "light",
+      "viewport": {
+        "type": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 23,
+      "incompleteCount": 1
+    },
+    {
+      "page": "/login",
+      "theme": "dark",
+      "viewport": {
+        "type": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 23,
+      "incompleteCount": 1
+    },
+    {
+      "page": "/",
+      "theme": "light",
+      "viewport": {
+        "type": "desktop",
+        "width": 1280,
+        "height": 800
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 29,
+      "incompleteCount": 2
+    },
+    {
+      "page": "/",
+      "theme": "dark",
+      "viewport": {
+        "type": "desktop",
+        "width": 1280,
+        "height": 800
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 29,
+      "incompleteCount": 2
+    },
+    {
+      "page": "/",
+      "theme": "light",
+      "viewport": {
+        "type": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 25,
+      "incompleteCount": 2
+    },
+    {
+      "page": "/",
+      "theme": "dark",
+      "viewport": {
+        "type": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 25,
+      "incompleteCount": 2
+    },
+    {
+      "page": "/insights",
+      "theme": "light",
+      "viewport": {
+        "type": "desktop",
+        "width": 1280,
+        "height": 800
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 22,
+      "incompleteCount": 0
+    },
+    {
+      "page": "/insights",
+      "theme": "dark",
+      "viewport": {
+        "type": "desktop",
+        "width": 1280,
+        "height": 800
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 22,
+      "incompleteCount": 0
+    },
+    {
+      "page": "/insights",
+      "theme": "light",
+      "viewport": {
+        "type": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 20,
+      "incompleteCount": 1
+    },
+    {
+      "page": "/insights",
+      "theme": "dark",
+      "viewport": {
+        "type": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 20,
+      "incompleteCount": 1
+    },
+    {
+      "page": "/ticket/TCK-1001",
+      "theme": "light",
+      "viewport": {
+        "type": "desktop",
+        "width": 1280,
+        "height": 800
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 28,
+      "incompleteCount": 2
+    },
+    {
+      "page": "/ticket/TCK-1001",
+      "theme": "dark",
+      "viewport": {
+        "type": "desktop",
+        "width": 1280,
+        "height": 800
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 28,
+      "incompleteCount": 2
+    },
+    {
+      "page": "/ticket/TCK-1001",
+      "theme": "light",
+      "viewport": {
+        "type": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 27,
+      "incompleteCount": 2
+    },
+    {
+      "page": "/ticket/TCK-1001",
+      "theme": "dark",
+      "viewport": {
+        "type": "mobile",
+        "width": 390,
+        "height": 844
+      },
+      "violationsCount": 0,
+      "violations": [],
+      "passesCount": 27,
+      "incompleteCount": 2
+    }
+  ],
+  "allViolations": [],
+  "colorContrastViolations": []
+}

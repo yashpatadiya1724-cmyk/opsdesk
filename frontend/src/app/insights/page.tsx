@@ -13,6 +13,7 @@ import {
   ThemeDetailDrawer,
   InsightsEmptyState,
   InsightsUnauthorizedState,
+  DeadLetterQueueCard,
 } from "@/components/insights";
 
 export default function InsightsPage() {
@@ -149,7 +150,12 @@ export default function InsightsPage() {
         />
       )}
 
-      {/* 4. Slide-Out Drawer: Detailed Theme Breakdown & Sample Tickets */}
+      {/* 4. Dead-Letter Queue (DLQ) Management for Operations Leads */}
+      {isLead && (
+        <DeadLetterQueueCard currentUserId={currentUser.id} />
+      )}
+
+      {/* 5. Slide-Out Drawer: Detailed Theme Breakdown & Sample Tickets */}
       <ThemeDetailDrawer
         theme={selectedTheme}
         days={days}
