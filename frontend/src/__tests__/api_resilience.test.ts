@@ -2,6 +2,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   fetchTickets,
   createTicket,
+  assignTicket,
+  unassignTicket,
+  updateTicketStatus,
+  escalateTicket,
+  transferTicket,
   bulkAssignTickets,
   bulkUpdateStatus,
 } from "@/lib/api";
@@ -85,5 +90,34 @@ describe("Frontend API Client Resilience: Tracing, Idempotency & Error Correlati
     });
 
     await expect(fetchTickets("triage")).rejects.toThrow("Internal server error (Ref: trace-500-abc)");
+  });
+
+  it("attaches If-Match ETag header when expectedVersion is provided on ticket mutations", async () => {
+    const ifMatchValues: Array<string | null> = [];
+    global.fetch = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const hdrs = new Headers(init?.headers);
+      ifMatchValues.push(hdrs.get("If-Match"));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ status: "ok" }),
+      };
+    });
+
+    await assignTicket("TCK-1", "USR-101", "USR-101", 3);
+    await unassignTicket("TCK-1", "USR-101", 4);
+    await updateTicketStatus("TCK-1", "Pending", "USR-101", 5);
+    await escalateTicket("TCK-1", "Urgent", "USR-101", 6);
+    await transferTicket("TCK-1", "USR-102", "Handoff", "USR-101", 7);
+    await assignTicket("TCK-1", "USR-101", "USR-101");
+
+    expect(ifMatchValues).toEqual([
+      'W/"3"',
+      'W/"4"',
+      'W/"5"',
+      'W/"6"',
+      'W/"7"',
+      null,
+    ]);
   });
 });

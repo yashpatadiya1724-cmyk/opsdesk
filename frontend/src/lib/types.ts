@@ -74,6 +74,7 @@ export interface TicketDetail extends TicketSummary {
   linked_ticket_ids: string[];
   messages: TicketMessage[];
   side_conversations: SideConversation[];
+  version?: number;
   updated_at: string;
 }
 

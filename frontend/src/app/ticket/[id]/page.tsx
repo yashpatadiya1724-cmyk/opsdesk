@@ -221,7 +221,7 @@ export default function TicketDetailPage() {
   // Actions
   const handleClaim = async () => {
     try {
-      await assignTicket(ticketId, currentUser.id, currentUser.id);
+      await assignTicket(ticketId, currentUser.id, currentUser.id, ticket?.version);
       showToast("Ticket claimed and assigned to your queue", "success");
       loadTicket();
     } catch (err: unknown) {
@@ -231,7 +231,7 @@ export default function TicketDetailPage() {
 
   const handleUnassign = async () => {
     try {
-      await unassignTicket(ticketId, currentUser.id);
+      await unassignTicket(ticketId, currentUser.id, ticket?.version);
       showToast("Ticket unassigned and returned to triage queue", "info");
       loadTicket();
     } catch (err: unknown) {
@@ -241,7 +241,7 @@ export default function TicketDetailPage() {
 
   const handleStatusChange = async (newStatus: string) => {
     try {
-      await updateTicketStatus(ticketId, newStatus, currentUser.id);
+      await updateTicketStatus(ticketId, newStatus, currentUser.id, ticket?.version);
       showToast(`Status updated to ${newStatus}`, "info");
       loadTicket();
     } catch (err: unknown) {
@@ -252,7 +252,7 @@ export default function TicketDetailPage() {
   const handleEscalateConfirm = async (reason: string) => {
     setEscalating(true);
     try {
-      await escalateTicket(ticketId, reason, currentUser.id);
+      await escalateTicket(ticketId, reason, currentUser.id, ticket?.version);
       setEscalateModalOpen(false);
       setEscalatedSuccess(true);
       setTimeout(() => setEscalatedSuccess(false), 3500);
@@ -268,7 +268,7 @@ export default function TicketDetailPage() {
   const handleTransferConfirm = async (targetAgentId: string, reason: string) => {
     setTransferring(true);
     try {
-      await transferTicket(ticketId, targetAgentId, reason, currentUser.id);
+      await transferTicket(ticketId, targetAgentId, reason, currentUser.id, ticket?.version);
       setTransferModalOpen(false);
       showToast(
         `Ticket transferred to ${targetAgentId} (supplier thread recipients preserved)`,

@@ -117,36 +117,45 @@ export async function createTicket(
   }, userId);
 }
 
-export async function assignTicket(ticketId: string, agentId: string, userId: string = "USR-101") {
+function occHeaders(expectedVersion?: number): Record<string, string> | undefined {
+  return expectedVersion !== undefined ? { "If-Match": `W/"${expectedVersion}"` } : undefined;
+}
+
+export async function assignTicket(ticketId: string, agentId: string, userId: string = "USR-101", expectedVersion?: number) {
   return request(`/api/tickets/${ticketId}/assign`, {
     method: "POST",
+    headers: occHeaders(expectedVersion),
     body: JSON.stringify({ agent_id: agentId }),
   }, userId);
 }
 
-export async function unassignTicket(ticketId: string, userId: string = "USR-101") {
+export async function unassignTicket(ticketId: string, userId: string = "USR-101", expectedVersion?: number) {
   return request(`/api/tickets/${ticketId}/unassign`, {
     method: "POST",
+    headers: occHeaders(expectedVersion),
   }, userId);
 }
 
-export async function updateTicketStatus(ticketId: string, status: string, userId: string = "USR-101") {
+export async function updateTicketStatus(ticketId: string, status: string, userId: string = "USR-101", expectedVersion?: number) {
   return request(`/api/tickets/${ticketId}/status`, {
     method: "POST",
+    headers: occHeaders(expectedVersion),
     body: JSON.stringify({ status }),
   }, userId);
 }
 
-export async function escalateTicket(ticketId: string, reason: string, userId: string = "USR-101") {
+export async function escalateTicket(ticketId: string, reason: string, userId: string = "USR-101", expectedVersion?: number) {
   return request(`/api/tickets/${ticketId}/escalate`, {
     method: "POST",
+    headers: occHeaders(expectedVersion),
     body: JSON.stringify({ reason }),
   }, userId);
 }
 
-export async function transferTicket(ticketId: string, targetAgentId: string, reason: string, userId: string = "USR-101") {
+export async function transferTicket(ticketId: string, targetAgentId: string, reason: string, userId: string = "USR-101", expectedVersion?: number) {
   return request(`/api/tickets/${ticketId}/transfer`, {
     method: "POST",
+    headers: occHeaders(expectedVersion),
     body: JSON.stringify({ target_agent_id: targetAgentId, reason }),
   }, userId);
 }
