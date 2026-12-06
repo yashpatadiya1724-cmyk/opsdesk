@@ -2,10 +2,20 @@ import { TicketsListResponse, TicketDetail, InsightsResponse } from "./types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
+function generateCorrelationId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 async function request<T>(path: string, options: RequestInit = {}, userId: string = "USR-101"): Promise<T> {
   const url = `${API_BASE}${path}`;
   const headers = new Headers(options.headers || {});
   headers.set("X-User-Id", userId);
+  if (!headers.has("X-Request-ID")) {
+    headers.set("X-Request-ID", generateCorrelationId());
+  }
 
   if (typeof window !== "undefined") {
     const token = localStorage.getItem("opsdesk_token");
@@ -32,11 +42,23 @@ async function request<T>(path: string, options: RequestInit = {}, userId: strin
       }
     }
     let errorDetail = `HTTP ${res.status}`;
+    let errRequestId: string | null = res.headers?.get?.("X-Request-ID") ?? null;
     try {
       const errJson = await res.json();
       errorDetail = errJson.detail || errorDetail;
+      if (errJson.request_id) {
+        errRequestId = errJson.request_id;
+      }
     } catch {
       // ignore json parse error
+    }
+    if (res.status === 429) {
+      const retryAfter = res.headers?.get?.("Retry-After");
+      if (retryAfter && !errorDetail.includes("Retry")) {
+        errorDetail = `${errorDetail} (Retry after ${retryAfter}s)`;
+      }
+    } else if (res.status >= 500 && errRequestId) {
+      errorDetail = `${errorDetail} (Ref: ${errRequestId})`;
     }
     throw new Error(errorDetail);
   }
@@ -85,10 +107,12 @@ export async function createTicket(
     intent?: string | null;
     agency_id?: string | null;
   },
-  userId: string = "USR-101"
+  userId: string = "USR-101",
+  idempotencyKey?: string
 ): Promise<{ id: string; tboh_id: string; status: string }> {
   return request("/api/tickets", {
     method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey || generateCorrelationId() },
     body: JSON.stringify(payload),
   }, userId);
 }
@@ -196,22 +220,34 @@ export async function loginUser(
   return data;
 }
 
-export async function bulkAssignTickets(ticketIds: string[], agentId: string, userId: string = "USR-101") {
+export async function bulkAssignTickets(
+  ticketIds: string[],
+  agentId: string,
+  userId: string = "USR-101",
+  idempotencyKey?: string
+) {
   return request<{ status: string; total_assigned: number; agent_id: string; assigned_ticket_ids: string[] }>(
     "/api/tickets/bulk-assign",
     {
       method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey || generateCorrelationId() },
       body: JSON.stringify({ ticket_ids: ticketIds, agent_id: agentId }),
     },
     userId
   );
 }
 
-export async function bulkUpdateStatus(ticketIds: string[], newStatus: string, userId: string = "USR-101") {
+export async function bulkUpdateStatus(
+  ticketIds: string[],
+  newStatus: string,
+  userId: string = "USR-101",
+  idempotencyKey?: string
+) {
   return request<{ status: string; total_succeeded: number; total_failed: number; succeeded_ticket_ids: string[] }>(
     "/api/tickets/bulk-status",
     {
       method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey || generateCorrelationId() },
       body: JSON.stringify({ ticket_ids: ticketIds, status: newStatus }),
     },
     userId
