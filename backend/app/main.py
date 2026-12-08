@@ -700,13 +700,45 @@ def _resolve_sse_user(
 @app.get("/api/events/stream")
 async def sse_event_stream(
     request: Request,
-    current_user: User = Depends(_resolve_sse_user)
+    last_event_id: Optional[str] = Header(None, alias="Last-Event-ID"),
+    current_user: User = Depends(_resolve_sse_user),
+    db: Session = Depends(get_db)
 ):
     """
     Server-Sent Events (SSE) real-time streaming endpoint for live ticket dispatch & operations.
     Pushes ticket lifecycle events (created, assigned, status changed, escalated, messages)
-    with strict multi-tenant agency isolation.
+    with strict multi-tenant agency isolation and Last-Event-ID catch-up replay from EventOutbox.
     """
+    replay_events: List[Dict[str, Any]] = []
+    if last_event_id:
+        anchor = db.query(EventOutbox).filter(EventOutbox.id == last_event_id).first()
+        if anchor:
+            replay_q = db.query(EventOutbox).filter(
+                EventOutbox.created_at >= anchor.created_at,
+                EventOutbox.id != anchor.id
+            )
+            if current_user.role == "Requester":
+                replay_q = replay_q.filter(
+                    EventOutbox.visibility == "public",
+                    EventOutbox.agency_id == current_user.agency_id
+                )
+            missed = replay_q.order_by(EventOutbox.created_at.asc()).limit(100).all()
+            for ev in missed:
+                try:
+                    ev_payload = json.loads(ev.payload_json) if ev.payload_json else {}
+                except Exception:
+                    ev_payload = {}
+                replay_events.append({
+                    "id": ev.id,
+                    "event": ev.event_type,
+                    "ticket_id": ev.ticket_id,
+                    "agency_id": ev.agency_id,
+                    "visibility": ev.visibility,
+                    "data": ev_payload,
+                    "timestamp": ev.created_at.isoformat() if ev.created_at else datetime.now(timezone.utc).isoformat(),
+                    "replayed": True
+                })
+
     broadcaster = get_broadcaster()
     subscriber = await broadcaster.subscribe(
         user_id=current_user.id,
@@ -723,6 +755,10 @@ async def sse_event_stream(
                 "agency_id": current_user.agency_id
             })
             yield f"event: connected\ndata: {init_data}\n\n"
+            yield "retry: 3000\n\n"
+
+            for rev in replay_events:
+                yield f"id: {rev['id']}\nevent: {rev['event']}\ndata: {json.dumps(rev)}\n\n"
 
             while True:
                 if await request.is_disconnected():
@@ -730,8 +766,12 @@ async def sse_event_stream(
                 try:
                     event_data = await asyncio.wait_for(subscriber.queue.get(), timeout=1.0)
                     evt_type = event_data.get("event", "message")
+                    evt_id = event_data.get("id")
                     payload_str = json.dumps(event_data)
-                    yield f"event: {evt_type}\ndata: {payload_str}\n\n"
+                    if evt_id:
+                        yield f"id: {evt_id}\nevent: {evt_type}\ndata: {payload_str}\n\n"
+                    else:
+                        yield f"event: {evt_type}\ndata: {payload_str}\n\n"
                 except asyncio.TimeoutError:
                     if await request.is_disconnected():
                         break

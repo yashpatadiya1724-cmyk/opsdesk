@@ -717,4 +717,92 @@ def test_structured_500_response_with_request_id(client, monkeypatch):
     assert "sensitive internal" not in res.text
 
 
+def test_sse_last_event_id_replay_and_tenant_isolation(client, db_session):
+    """
+    Verifies SSE Last-Event-ID catch-up replay from EventOutbox:
+    1. Staff reconnects with Last-Event-ID and receives missed public & internal events across agencies.
+    2. Requester (AGY-001) reconnects with Last-Event-ID and receives ONLY public AGY-001 events.
+    """
+    now = datetime.now(timezone.utc)
+    ticket = db_session.query(Ticket).first()
+    assert ticket is not None
+
+    anchor = EventOutbox(
+        id="EVT-SSE-ANCHOR-000",
+        event_type="ticket.created",
+        ticket_id=ticket.id,
+        agency_id="AGY-001",
+        visibility="public",
+        payload_json=json.dumps({"seq": 0}),
+        created_at=now - timedelta(seconds=30),
+    )
+    missed_public_agy1 = EventOutbox(
+        id="EVT-SSE-MISS-001",
+        event_type="ticket.assigned",
+        ticket_id=ticket.id,
+        agency_id="AGY-001",
+        visibility="public",
+        payload_json=json.dumps({"seq": 1}),
+        created_at=now - timedelta(seconds=20),
+    )
+    missed_internal_agy1 = EventOutbox(
+        id="EVT-SSE-MISS-002",
+        event_type="message.created",
+        ticket_id=ticket.id,
+        agency_id="AGY-001",
+        visibility="internal",
+        payload_json=json.dumps({"seq": 2, "secret": "staff-only"}),
+        created_at=now - timedelta(seconds=10),
+    )
+    missed_public_agy2 = EventOutbox(
+        id="EVT-SSE-MISS-003",
+        event_type="ticket.status_changed",
+        ticket_id=ticket.id,
+        agency_id="AGY-002",
+        visibility="public",
+        payload_json=json.dumps({"seq": 3}),
+        created_at=now - timedelta(seconds=5),
+    )
+    db_session.add_all([anchor, missed_public_agy1, missed_internal_agy1, missed_public_agy2])
+    db_session.commit()
+
+    # 1. Staff reconnects -> receives all 3 missed events with id: lines
+    with client.stream(
+        "GET",
+        "/api/events/stream",
+        headers={"X-User-Id": "USR-101", "Last-Event-ID": "EVT-SSE-ANCHOR-000"},
+    ) as resp:
+        assert resp.status_code == status.HTTP_200_OK
+        staff_lines = []
+        for line in resp.iter_lines():
+            if line:
+                staff_lines.append(line)
+            if len(staff_lines) >= 12:
+                break
+        joined_staff = "\n".join(staff_lines)
+        assert "id: EVT-SSE-MISS-001" in joined_staff
+        assert "id: EVT-SSE-MISS-002" in joined_staff
+        assert "id: EVT-SSE-MISS-003" in joined_staff
+
+    # 2. Requester (AGY-001) reconnects -> receives ONLY EVT-SSE-MISS-001, never internal or AGY-002
+    with client.stream(
+        "GET",
+        "/api/events/stream",
+        headers={"X-User-Id": "USR-201", "Last-Event-ID": "EVT-SSE-ANCHOR-000"},
+    ) as resp_req:
+        assert resp_req.status_code == status.HTTP_200_OK
+        req_lines = []
+        for line in resp_req.iter_lines():
+            if line:
+                req_lines.append(line)
+            # connected (2) + retry (1) + 1 replayed event (3) = 6, plus keepalive
+            if len(req_lines) >= 7:
+                break
+        joined_req = "\n".join(req_lines)
+        assert "id: EVT-SSE-MISS-001" in joined_req
+        assert "EVT-SSE-MISS-002" not in joined_req
+        assert "EVT-SSE-MISS-003" not in joined_req
+        assert "staff-only" not in joined_req
+
+
 

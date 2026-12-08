@@ -45,12 +45,13 @@ class EventBroadcaster:
         ticket_id: str,
         agency_id: str,
         visibility: str,
-        payload: dict
+        payload: dict,
+        event_id: Optional[str] = None
     ):
         """Thread-safe dispatch from sync SQLAlchemy session code into the event loop."""
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(self.broadcast(event_type, ticket_id, agency_id, visibility, payload))
+            loop.create_task(self.broadcast(event_type, ticket_id, agency_id, visibility, payload, event_id=event_id))
         except RuntimeError:
             # No active event loop (e.g. offline migrations or CLI seeds)
             pass
@@ -61,7 +62,8 @@ class EventBroadcaster:
         ticket_id: str,
         agency_id: str,
         visibility: str,
-        payload: dict
+        payload: dict,
+        event_id: Optional[str] = None
     ):
         event_data = {
             "event": event_type,
@@ -71,6 +73,8 @@ class EventBroadcaster:
             "data": payload,
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
+        if event_id:
+            event_data["id"] = event_id
 
         async with self._lock:
             subscribers_snapshot = list(self._subscribers)
@@ -132,7 +136,8 @@ def emit_outbox_event(
         ticket_id=ticket_id,
         agency_id=agency_id,
         visibility=visibility,
-        payload=payload
+        payload=payload,
+        event_id=event.id
     )
 
     return event

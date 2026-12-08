@@ -1281,7 +1281,7 @@
     },
     "/api/events/stream": {
       "get": {
-        "description": "Server-Sent Events (SSE) real-time streaming endpoint for live ticket dispatch & operations.\nPushes ticket lifecycle events (created, assigned, status changed, escalated, messages)\nwith strict multi-tenant agency isolation.",
+        "description": "Server-Sent Events (SSE) real-time streaming endpoint for live ticket dispatch & operations.\nPushes ticket lifecycle events (created, assigned, status changed, escalated, messages)\nwith strict multi-tenant agency isolation and Last-Event-ID catch-up replay from EventOutbox.",
         "operationId": "sse_event_stream_api_events_stream_get",
         "parameters": [
           {
@@ -1314,6 +1314,22 @@
                 }
               ],
               "title": "User Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
             }
           },
           {
