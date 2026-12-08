@@ -1,8 +1,10 @@
+import asyncio
 import uuid
 import csv
 import io
 import json
 import hashlib
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, Depends, HTTPException, Query, Header, Request, Response, status
@@ -21,14 +23,16 @@ from backend.app.schemas import (
     TicketEscalateSchema, TicketTransferSchema, TicketLinkSuggestionSchema, MessageCreateSchema,
     SideThreadCreateSchema, SideThreadMessageCreateSchema,
     IntentSuggestRequestSchema, IntentSuggestResponseSchema, to_utc_aware,
-    LoginRequest, LoginResponse
+    LoginRequest, LoginResponse, AgencyTierUpdateSchema,
+    BulkAssignRequestSchema, BulkStatusUpdateSchema,
+    DeadLetterEventSchema, DeadLetterListResponseSchema, DeadLetterRetryResponseSchema
 )
 from backend.app.auth import (
     get_current_user, verify_password, create_access_token,
     DEFAULT_JWT_SECRET, DEFAULT_JWT_ALGORITHM, ALLOWED_JWT_ALGORITHMS,
     is_production, get_bcrypt_rounds
 )
-from backend.app.events import emit_outbox_event, record_audit_log
+from backend.app.events import emit_outbox_event, record_audit_log, get_broadcaster
 from backend.config.routing_config import (
     DEFAULT_ESCALATION_MANAGER_ID,
     REGION_MAPPING,
@@ -42,7 +46,7 @@ from backend.services.routing_engine import (
     compute_ticket_urgency_fields, refresh_stale_queue_scores,
     get_sql_queue_score_expr, compute_ticket_queue_score
 )
-from backend.services.intent_classifier import suggest_ticket_intent
+from backend.services.intent_classifier import suggest_ticket_intent, get_ai_stats
 
 import os
 import time
@@ -58,13 +62,18 @@ from backend.app.rate_limiter import (
 logger = logging.getLogger("opsdesk.access")
 logging.basicConfig(level=logging.INFO)
 
+_START_TIME = time.time()
+
 app = FastAPI(
     title="OpsDesk: B2B Travel Operations Case Management API",
     description="Operational case management platform tailored for high-volume B2B travel operations.",
     version="1.0.0"
 )
 
-cors_origins_env = os.environ.get("ALLOWED_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+cors_origins_env = os.environ.get(
+    "ALLOWED_CORS_ORIGINS",
+    "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3100,http://127.0.0.1:3100"
+)
 allowed_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
 
 app.add_middleware(
@@ -73,12 +82,116 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Next-Cursor", "X-Request-ID"],
+    expose_headers=[
+        "X-Next-Cursor",
+        "X-Request-ID",
+        "ETag",
+        "Idempotent-Replay",
+        "RateLimit-Limit",
+        "RateLimit-Remaining",
+        "RateLimit-Reset",
+        "Retry-After",
+    ],
 )
+
+
+class RequestBodySizeLimitMiddleware:
+    """
+    Enforces maximum request body size (MAX_BODY_BYTES, default 1MB).
+    Checks Content-Length header, and monitors streamed request body chunks.
+    Returns 413 Payload Too Large if size limit is exceeded.
+    """
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        try:
+            max_bytes = int(os.environ.get("MAX_BODY_BYTES", "1048576"))
+        except (ValueError, TypeError):
+            max_bytes = 1048576
+
+        headers = dict(scope.get("headers", []))
+        cl_bytes = headers.get(b"content-length")
+        path = scope.get("path", "")
+        security_headers = [
+            (b"x-content-type-options", b"nosniff"),
+            (b"referrer-policy", b"no-referrer"),
+            (b"x-frame-options", b"DENY"),
+        ]
+        if path.startswith("/api/"):
+            security_headers.append((b"cache-control", b"no-store"))
+
+        if cl_bytes:
+            try:
+                cl = int(cl_bytes)
+                if cl > max_bytes:
+                    body = json.dumps({"detail": f"Payload Too Large: {cl} bytes exceeds maximum allowed {max_bytes} bytes"}).encode("utf-8")
+                    res_headers = [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("utf-8")),
+                    ] + security_headers
+                    await send({
+                        "type": "http.response.start",
+                        "status": 413,
+                        "headers": res_headers,
+                    })
+                    await send({
+                        "type": "http.response.body",
+                        "body": body,
+                    })
+                    return
+            except ValueError:
+                pass
+
+        total_bytes = 0
+
+        async def limited_receive():
+            nonlocal total_bytes
+            message = await receive()
+            if message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Payload Too Large: body exceeded maximum allowed {max_bytes} bytes"
+                    )
+            return message
+
+        try:
+            await self.app(scope, limited_receive, send)
+        except HTTPException as exc:
+            if exc.status_code == 413:
+                body = json.dumps({"detail": exc.detail}).encode("utf-8")
+                res_headers = [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("utf-8")),
+                ] + security_headers
+                await send({
+                    "type": "http.response.start",
+                    "status": 413,
+                    "headers": res_headers,
+                })
+                await send({
+                    "type": "http.response.body",
+                    "body": body,
+                })
+            else:
+                raise
+
+
+app.add_middleware(RequestBodySizeLimitMiddleware)
 
 RATE_LIMIT_PER_MINUTE = int(os.environ.get("RATE_LIMIT_PER_MINUTE", "120"))
 RATE_LIMIT_MAX_KEYS = int(os.environ.get("RATE_LIMIT_MAX_KEYS", "10000"))
 RATE_LIMIT_WINDOW = 60.0  # seconds
+
+RATE_LIMIT_TICKET_CREATE_USER_PER_MINUTE = int(os.environ.get("RATE_LIMIT_TICKET_CREATE_USER_PER_MINUTE", "10"))
+RATE_LIMIT_TICKET_CREATE_AGENCY_PER_HOUR = int(os.environ.get("RATE_LIMIT_TICKET_CREATE_AGENCY_PER_HOUR", "100"))
 
 IDEMPOTENCY_TTL_HOURS = int(os.environ.get("IDEMPOTENCY_TTL_HOURS", "24"))
 APP_ENV = os.environ.get("APP_ENV", "development").lower()
@@ -142,8 +255,32 @@ def purge_expired_idempotency_records(db: Session) -> int:
     return deleted
 
 
-@app.on_event("startup")
-def on_app_startup():
+_score_refresher_task = None
+
+
+async def _score_refresher_worker():
+    """
+    In-process background task that refreshes stale queue scores across tickets.
+    Bounded staleness guarantee: Stored scores reflect time urgency within at most 30 seconds
+    (the background refresher run interval).
+    """
+    interval = float(os.getenv("SCORE_REFRESHER_INTERVAL", "30"))
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            from backend.app.database import SessionLocal
+            with SessionLocal() as db:
+                refreshed = refresh_stale_queue_scores(db)
+                if refreshed > 0:
+                    logger.info(json.dumps({"event": "score_refresher_run", "refreshed": refreshed}))
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning(f"Error in score_refresher_worker: {exc}")
+
+
+async def on_app_startup():
+    global _score_refresher_task
     validate_production_auth_settings()
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
@@ -152,52 +289,142 @@ def on_app_startup():
             with SessionLocal() as db:
                 purged = purge_expired_idempotency_records(db)
                 if purged > 0:
-                    logger.info(f'{{"event": "idempotency_startup_purge", "purged": {purged}}}')
+                    logger.info(json.dumps({"event": "idempotency_startup_purge", "purged": purged}))
         except Exception as exc:
             logger.warning(f"Startup maintenance warning: {exc}")
 
+        score_refresher_enabled = os.getenv("SCORE_REFRESHER_ENABLED", "true").lower() in ("true", "1", "yes")
+        if score_refresher_enabled:
+            _score_refresher_task = asyncio.create_task(_score_refresher_worker())
+
+
+async def on_app_shutdown():
+    global _score_refresher_task
+    if _score_refresher_task and not _score_refresher_task.done():
+        _score_refresher_task.cancel()
+        try:
+            await _score_refresher_task
+        except asyncio.CancelledError:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await on_app_startup()
+    try:
+        yield
+    finally:
+        await on_app_shutdown()
+
+
+app.router.lifespan_context = lifespan
+
 @app.middleware("http")
 async def opsdesk_protection_middleware(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    raw_request_id = request.headers.get("X-Request-ID")
+    request_id = raw_request_id if raw_request_id else str(uuid.uuid4())
     start_time = time.time()
 
-    # Rate limiting check: Keyed on both X-User-Id and client IP
+    # Rate limiting check:
+    # Must NOT use client-supplied X-User-Id header as a bucket key before authentication.
+    # Before auth, key strictly on ip:{client_ip}.
+    # After authentication (e.g. if user is authenticated via JWT), key on user:{user_id}.
     if request.url.path not in ["/health", "/ready", "/docs", "/openapi.json"]:
-        user_id = request.headers.get("X-User-Id")
-        client_ip = get_client_ip(request)
+        authenticated_user_id = None
+        auth_header = request.headers.get("Authorization")
+        if auth_header and auth_header.startswith("Bearer "):
+            token = auth_header[7:].strip()
+            try:
+                from backend.app.auth import decode_access_token
+                payload = decode_access_token(token)
+                authenticated_user_id = payload.get("sub")
+            except Exception:
+                authenticated_user_id = None
 
-        keys_to_check = []
-        if user_id:
-            keys_to_check.append(f"user:{user_id}")
-        if client_ip:
-            keys_to_check.append(f"ip:{client_ip}")
+        if authenticated_user_id:
+            rate_limit_key = f"user:{authenticated_user_id}"
+        else:
+            client_ip = get_client_ip(request)
+            rate_limit_key = f"ip:{client_ip}"
 
-        rate_limited_key = None
-        for key in keys_to_check:
-            if _rate_limiter.is_rate_limited(key, RATE_LIMIT_PER_MINUTE, RATE_LIMIT_WINDOW):
-                rate_limited_key = key
-                break
+        if _rate_limiter.is_rate_limited(rate_limit_key, RATE_LIMIT_PER_MINUTE, RATE_LIMIT_WINDOW):
+            logger.warning(
+                json.dumps({
+                    "event": "rate_limited",
+                    "key": rate_limit_key,
+                    "request_id": request_id,
+                    "path": request.url.path
+                })
+            )
+            headers = {
+                "Retry-After": "60",
+                "RateLimit-Limit": str(RATE_LIMIT_PER_MINUTE),
+                "RateLimit-Remaining": "0",
+                "RateLimit-Reset": str(RATE_LIMIT_WINDOW),
+                "X-Request-ID": request_id,
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "X-Frame-Options": "DENY",
+            }
+            if request.url.path.startswith("/api/"):
+                headers["Cache-Control"] = "no-store"
 
-        if rate_limited_key:
-            logger.warning(f'{{"event": "rate_limited", "key": "{rate_limited_key}", "request_id": "{request_id}", "path": "{request.url.path}"}}')
-            resp = Response(
+            return Response(
                 content=json.dumps({"detail": "Rate limit exceeded. Please retry later."}),
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 media_type="application/json",
-                headers={"Retry-After": "60", "X-Request-ID": request_id}
+                headers=headers
             )
-            return resp
 
     try:
         response = await call_next(request)
     except Exception as exc:
         duration_ms = (time.time() - start_time) * 1000
-        logger.error(f'{{"event": "request_error", "request_id": "{request_id}", "method": "{request.method}", "path": "{request.url.path}", "duration_ms": {duration_ms:.2f}, "error": "{str(exc)}"}}')
-        raise exc
+        logger.error(
+            json.dumps({
+                "event": "request_error",
+                "request_id": request_id,
+                "method": request.method,
+                "path": request.url.path,
+                "duration_ms": round(duration_ms, 2),
+                "error": str(exc)
+            }),
+            exc_info=True
+        )
+        err_headers = {
+            "X-Request-ID": request_id,
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+        }
+        if request.url.path.startswith("/api/"):
+            err_headers["Cache-Control"] = "no-store"
+        return Response(
+            content=json.dumps({"detail": "Internal server error", "request_id": request_id}),
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            media_type="application/json",
+            headers=err_headers,
+        )
 
     duration_ms = (time.time() - start_time) * 1000
     response.headers["X-Request-ID"] = request_id
-    logger.info(f'{{"event": "request_completed", "request_id": "{request_id}", "method": "{request.method}", "path": "{request.url.path}", "status_code": {response.status_code}, "duration_ms": {duration_ms:.2f}}}')
+    response.headers["RateLimit-Limit"] = str(RATE_LIMIT_PER_MINUTE)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+
+    logger.info(
+        json.dumps({
+            "event": "request_completed",
+            "request_id": request_id,
+            "method": request.method,
+            "path": request.url.path,
+            "status_code": response.status_code,
+            "duration_ms": round(duration_ms, 2)
+        })
+    )
     return response
 
 # Allowed status transitions graph. Any invalid transition yields 409 Conflict.
@@ -222,15 +449,131 @@ def health_check():
 
 @app.get("/ready")
 def readiness_check(db: Session = Depends(get_db)):
-    """Readiness probe checking database connectivity via SELECT 1."""
+    """Deep readiness probe checking database connection, pool, rate limiter, and triage queue state."""
     try:
         db.execute(text("SELECT 1"))
-        return {"status": "ready", "database": "connected"}
+        limiter_status = getattr(_rate_limiter, "status", "fallback")
+        dialect_name = db.bind.dialect.name if db.bind else "unknown"
+
+        pool = getattr(db.bind, "pool", None)
+        pool_info = {
+            "size": pool.size() if pool and hasattr(pool, "size") else 0,
+            "checked_out": pool.checkedout() if pool and hasattr(pool, "checkedout") else 0,
+            "overflow": pool.overflow() if pool and hasattr(pool, "overflow") else 0
+        }
+
+        unassigned_count = (
+            db.query(func.count(Ticket.id))
+            .filter(Ticket.assigned_to.is_(None), Ticket.status.in_(["New", "Open", "Pending"]))
+            .scalar() or 0
+        )
+
+        dead_letter_count = (
+            db.query(func.count(EventOutbox.id))
+            .filter(EventOutbox.status == "dead_letter")
+            .scalar() or 0
+        )
+        pending_outbox_count = (
+            db.query(func.count(EventOutbox.id))
+            .filter(EventOutbox.status == "pending")
+            .scalar() or 0
+        )
+
+        return {
+            "status": "ready",
+            "database": "connected",
+            "database_dialect": dialect_name,
+            "database_pool": pool_info,
+            "rate_limiter": limiter_status,
+            "active_subscribers": get_broadcaster().active_subscribers_count,
+            "outbox": {
+                "pending": pending_outbox_count,
+                "dead_letter": dead_letter_count
+            },
+            "triage_queue": {
+                "unassigned_active": unassigned_count
+            },
+            "uptime_seconds": round(time.time() - _START_TIME, 2)
+        }
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Service unavailable: Database probe failed ({str(exc)})"
         )
+
+
+@app.get("/metrics")
+def prometheus_metrics(db: Session = Depends(get_db)):
+    """
+    Exposes Prometheus-formatted operational telemetry metrics.
+    Scraped by Prometheus / Datadog / Grafana agent.
+    """
+    status_counts = (
+        db.query(Ticket.status, Ticket.agency_id, func.count(Ticket.id))
+        .group_by(Ticket.status, Ticket.agency_id)
+        .all()
+    )
+
+    unassigned_count = (
+        db.query(func.count(Ticket.id))
+        .filter(Ticket.assigned_to.is_(None), Ticket.status.in_(["New", "Open", "Pending", "Escalated"]))
+        .scalar() or 0
+    )
+
+    subscribers_count = get_broadcaster().active_subscribers_count
+    pool = getattr(db.bind, "pool", None)
+    pool_size = pool.size() if pool and hasattr(pool, "size") else 0
+    pool_checked_out = pool.checkedout() if pool and hasattr(pool, "checkedout") else 0
+    pool_overflow = pool.overflow() if pool and hasattr(pool, "overflow") else 0
+
+    outbox_counts = (
+        db.query(EventOutbox.status, func.count(EventOutbox.id))
+        .group_by(EventOutbox.status)
+        .all()
+    )
+
+    lines = [
+        "# HELP opsdesk_tickets_total Gauge of tickets by status and agency",
+        "# TYPE opsdesk_tickets_total gauge"
+    ]
+    for st, ag, cnt in status_counts:
+        lines.append(f'opsdesk_tickets_total{{status="{st}",agency="{ag}"}} {cnt}')
+
+    lines.extend([
+        "# HELP opsdesk_outbox_events_total Gauge of transactional outbox events by status",
+        "# TYPE opsdesk_outbox_events_total gauge"
+    ])
+    for st, cnt in outbox_counts:
+        lines.append(f'opsdesk_outbox_events_total{{status="{st}"}} {cnt}')
+
+    lines.extend([
+        "# HELP opsdesk_triage_unassigned_total Gauge of unassigned active tickets in triage queue",
+        "# TYPE opsdesk_triage_unassigned_total gauge",
+        f"opsdesk_triage_unassigned_total {unassigned_count}",
+        "# HELP opsdesk_sse_subscribers_active Active real-time SSE listener connections",
+        "# TYPE opsdesk_sse_subscribers_active gauge",
+        f"opsdesk_sse_subscribers_active {subscribers_count}",
+        "# HELP opsdesk_db_pool_size Configured database connection pool size",
+        "# TYPE opsdesk_db_pool_size gauge",
+        f"opsdesk_db_pool_size {pool_size}",
+        "# HELP opsdesk_db_pool_checked_out Currently checked-out connections from pool",
+        "# TYPE opsdesk_db_pool_checked_out gauge",
+        f"opsdesk_db_pool_checked_out {pool_checked_out}",
+        "# HELP opsdesk_db_pool_overflow Currently overflowing connections",
+        "# TYPE opsdesk_db_pool_overflow gauge",
+        f"opsdesk_db_pool_overflow {pool_overflow}",
+        "# HELP opsdesk_uptime_seconds Seconds since backend server process start",
+        "# TYPE opsdesk_uptime_seconds counter",
+        f"opsdesk_uptime_seconds {round(time.time() - _START_TIME, 2)}"
+    ])
+
+    return Response(
+        content="\n".join(lines) + "\n",
+        media_type="text/plain; version=0.0.4; charset=utf-8"
+    )
+
+
+RATE_LIMIT_AI_SUGGEST_USER_PER_MINUTE = int(os.environ.get("RATE_LIMIT_AI_SUGGEST_USER_PER_MINUTE", "20"))
 
 
 @app.post("/api/ai/suggest-intent", response_model=IntentSuggestResponseSchema)
@@ -239,8 +582,33 @@ def api_suggest_intent(
     current_user: User = Depends(get_current_user)
 ):
     """Suggests an operations intent category based on regex rules or fallback."""
+    try:
+        user_ai_limit = int(os.environ.get("RATE_LIMIT_AI_SUGGEST_USER_PER_MINUTE", str(RATE_LIMIT_AI_SUGGEST_USER_PER_MINUTE)))
+    except (ValueError, TypeError):
+        user_ai_limit = 20
+
+    if _rate_limiter.is_rate_limited(f"ai_suggest:user:{current_user.id}", user_ai_limit, 60.0):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded: too many AI intent suggestions requested",
+            headers={"Retry-After": "60"}
+        )
+
     intent, source = suggest_ticket_intent(payload.title, payload.description)
     return {"intent": intent, "source": source}
+
+
+@app.get("/api/ai/stats")
+def api_get_ai_stats(
+    current_user: User = Depends(get_current_user)
+):
+    """Returns aggregated AI intent suggestion statistics and fallback metrics. Restricted to Lead role."""
+    if current_user.role != "Lead":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: AI stats view is restricted to Lead role"
+        )
+    return get_ai_stats()
 
 
 # ============================================================================
@@ -248,16 +616,54 @@ def api_suggest_intent(
 # ============================================================================
 
 @app.post("/api/auth/login", response_model=LoginResponse)
-def login(payload: LoginRequest, db: Session = Depends(get_db)):
+def login(request: Request, payload: LoginRequest, db: Session = Depends(get_db)):
     """
     Authenticates user with email and password, returning a JWT access token.
+    Enforces dedicated failure rate limiter buckets:
+    - Per lower-cased email: 5 failures / 15 minutes (900 seconds)
+    - Per client IP: 20 failures / 15 minutes (900 seconds)
     Raises 401 Unauthorized if invalid credentials.
     """
-    user = db.query(User).filter(func.lower(User.email) == payload.email.strip().lower()).first()
-    if not user or not user.hashed_password:
+    cleaned_email = payload.email.strip().lower()
+    client_ip = get_client_ip(request)
+
+    email_bucket = f"login_fail:email:{cleaned_email}"
+    ip_bucket = f"login_fail:ip:{client_ip}"
+
+    # Check failure rate limit buckets (5 failures per email, 20 per IP in 900s)
+    if _rate_limiter.check_rate_limited(email_bucket, 5, 900.0) or _rate_limiter.check_rate_limited(ip_bucket, 20, 900.0):
+        return Response(
+            content=json.dumps({"detail": "Rate limit exceeded. Please retry later."}),
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            media_type="application/json",
+            headers={
+                "Retry-After": "900",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "X-Frame-Options": "DENY",
+                "Cache-Control": "no-store",
+            }
+        )
+
+    user = db.query(User).filter(func.lower(User.email) == cleaned_email).first()
+    valid = False
+    if user and user.hashed_password:
+        valid = verify_password(payload.password, user.hashed_password)
+
+    if not valid:
+        _rate_limiter.record_event(email_bucket, 900.0)
+        _rate_limiter.record_event(ip_bucket, 900.0)
+        logger.warning(
+            json.dumps({
+                "event": "login_failed",
+                "email": cleaned_email,
+                "client_ip": client_ip
+            })
+        )
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    if not verify_password(payload.password, user.hashed_password):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    # Success resets the email failure bucket
+    _rate_limiter.reset(email_bucket)
 
     try:
         jwt_expire_minutes = int(os.environ.get("JWT_EXPIRE_MINUTES", "480"))
@@ -277,6 +683,109 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
         "token_type": "bearer",
         "expires_in": expires_in_seconds
     }
+
+
+def _resolve_sse_user(
+    token: Optional[str] = Query(None),
+    user_id: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    x_user_id: Optional[str] = Header(None, alias="X-User-Id"),
+    db: Session = Depends(get_db)
+) -> User:
+    auth_header = authorization or (f"Bearer {token}" if token else None)
+    demo_user = x_user_id or user_id
+    return get_current_user(authorization=auth_header, x_user_id=demo_user, db=db)
+
+
+@app.get("/api/events/stream")
+async def sse_event_stream(
+    request: Request,
+    last_event_id: Optional[str] = Header(None, alias="Last-Event-ID"),
+    current_user: User = Depends(_resolve_sse_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Server-Sent Events (SSE) real-time streaming endpoint for live ticket dispatch & operations.
+    Pushes ticket lifecycle events (created, assigned, status changed, escalated, messages)
+    with strict multi-tenant agency isolation and Last-Event-ID catch-up replay from EventOutbox.
+    """
+    replay_events: List[Dict[str, Any]] = []
+    if last_event_id:
+        anchor = db.query(EventOutbox).filter(EventOutbox.id == last_event_id).first()
+        if anchor:
+            replay_q = db.query(EventOutbox).filter(
+                EventOutbox.created_at >= anchor.created_at,
+                EventOutbox.id != anchor.id
+            )
+            if current_user.role == "Requester":
+                replay_q = replay_q.filter(
+                    EventOutbox.visibility == "public",
+                    EventOutbox.agency_id == current_user.agency_id
+                )
+            missed = replay_q.order_by(EventOutbox.created_at.asc()).limit(100).all()
+            for ev in missed:
+                try:
+                    ev_payload = json.loads(ev.payload_json) if ev.payload_json else {}
+                except Exception:
+                    ev_payload = {}
+                replay_events.append({
+                    "id": ev.id,
+                    "event": ev.event_type,
+                    "ticket_id": ev.ticket_id,
+                    "agency_id": ev.agency_id,
+                    "visibility": ev.visibility,
+                    "data": ev_payload,
+                    "timestamp": ev.created_at.isoformat() if ev.created_at else datetime.now(timezone.utc).isoformat(),
+                    "replayed": True
+                })
+
+    broadcaster = get_broadcaster()
+    subscriber = await broadcaster.subscribe(
+        user_id=current_user.id,
+        agency_id=current_user.agency_id,
+        role=current_user.role
+    )
+
+    async def event_generator():
+        try:
+            init_data = json.dumps({
+                "status": "connected",
+                "user_id": current_user.id,
+                "role": current_user.role,
+                "agency_id": current_user.agency_id
+            })
+            yield f"event: connected\ndata: {init_data}\n\n"
+            yield "retry: 3000\n\n"
+
+            for rev in replay_events:
+                yield f"id: {rev['id']}\nevent: {rev['event']}\ndata: {json.dumps(rev)}\n\n"
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event_data = await asyncio.wait_for(subscriber.queue.get(), timeout=1.0)
+                    evt_type = event_data.get("event", "message")
+                    evt_id = event_data.get("id")
+                    payload_str = json.dumps(event_data)
+                    if evt_id:
+                        yield f"id: {evt_id}\nevent: {evt_type}\ndata: {payload_str}\n\n"
+                    else:
+                        yield f"event: {evt_type}\ndata: {payload_str}\n\n"
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    yield ": keepalive\n\n"
+        finally:
+            await broadcaster.unsubscribe(subscriber)
+
+    headers = {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+    return StreamingResponse(event_generator(), media_type="text/event-stream", headers=headers)
 
 
 # ============================================================================
@@ -367,10 +876,8 @@ def list_tickets(
 
     now = datetime.now(timezone.utc)
     if view in ["triage", "my_queue"]:
-        dialect = db.bind.dialect.name if (db.bind is not None) else "sqlite"
-        score_expr = get_sql_queue_score_expr(now=now, dialect_name=dialect)
-        query = query.outerjoin(Agency, Ticket.agency_id == Agency.id).order_by(
-            score_expr.desc(),
+        query = query.order_by(
+            Ticket.queue_score.desc(),
             Ticket.effective_deadline_at.asc(),
             Ticket.id.asc()
         )
@@ -409,11 +916,19 @@ def list_tickets(
             now=now
         )
         agency_tier = agency_map.get(t.agency_id) if current_user.role != "Requester" else None
-        dynamic_score = compute_ticket_queue_score(
-            ticket=t,
-            agency_tier=agency_tier,
-            now=now,
-            user_role=current_user.role
+        score_val = (
+            None
+            if current_user.role == "Requester"
+            else (
+                t.queue_score
+                if t.queue_score is not None
+                else compute_ticket_queue_score(
+                    ticket=t,
+                    agency_tier=agency_tier,
+                    now=now,
+                    user_role=current_user.role,
+                )
+            )
         )
 
         results.append({
@@ -430,7 +945,7 @@ def list_tickets(
             "assigned_to": t.assigned_to if current_user.role != "Requester" else None,
             "routing_reason": t.routing_reason if current_user.role != "Requester" else None,
             "sla": sla,
-            "queue_score": dynamic_score,
+            "queue_score": score_val,
             "created_at": t.created_at.isoformat()
         })
 
@@ -440,6 +955,7 @@ def list_tickets(
 @app.post("/api/tickets", status_code=status.HTTP_201_CREATED)
 def create_ticket(
     payload: TicketCreateSchema,
+    response: Response,
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -472,6 +988,7 @@ def create_ticket(
                         status_code=status.HTTP_409_CONFLICT,
                         detail="Conflict: Idempotency-Key was already used with a different request payload."
                     )
+                response.headers["Idempotent-Replay"] = "true"
                 return json.loads(existing_record.response_json)
 
     # 1. Strict agency determination
@@ -489,10 +1006,39 @@ def create_ticket(
     if not agency:
         raise HTTPException(status_code=400, detail="Invalid agency_id specified")
 
-    # 2. Intent suggestion if not provided
-    resolved_intent = payload.intent
-    if not resolved_intent:
+    # Rate limiting for ticket creation (per-user and per-agency)
+    try:
+        user_create_limit = int(os.environ.get("RATE_LIMIT_TICKET_CREATE_USER_PER_MINUTE", str(RATE_LIMIT_TICKET_CREATE_USER_PER_MINUTE)))
+    except (ValueError, TypeError):
+        user_create_limit = 10
+
+    if _rate_limiter.is_rate_limited(f"ticket_create:user:{current_user.id}", user_create_limit, 60.0):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded: too many tickets created",
+            headers={"Retry-After": "60"}
+        )
+
+    try:
+        agency_create_limit = int(os.environ.get("RATE_LIMIT_TICKET_CREATE_AGENCY_PER_HOUR", str(RATE_LIMIT_TICKET_CREATE_AGENCY_PER_HOUR)))
+    except (ValueError, TypeError):
+        agency_create_limit = 100
+
+    if _rate_limiter.is_rate_limited(f"ticket_create:agency:{resolved_agency_id}", agency_create_limit, 3600.0):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded: too many tickets created",
+            headers={"Retry-After": "3600"}
+        )
+
+    # 2. Intent suggestion / resolution
+    # Client-supplied intent from Requesters is untrusted and ignored; classify server-side.
+    if current_user.role == "Requester":
         resolved_intent, _ = suggest_ticket_intent(payload.title, payload.description)
+    else:
+        resolved_intent = payload.intent
+        if not resolved_intent:
+            resolved_intent, _ = suggest_ticket_intent(payload.title, payload.description)
 
     # 3. Tier-1 Routing
     # Find available desk agents
@@ -529,11 +1075,13 @@ def create_ticket(
 
     priority = payload.priority
     ticket_status = "Open" if assigned_agent_id else "New"
-    is_emergency_bypass = (
+    is_near_checkin = (
         deadline_hours is not None
         and 0.0 <= deadline_hours <= EMERGENCY_BYPASS_HOURS
         and resolved_intent in EMERGENCY_BYPASS_INTENTS
     )
+    is_staff = current_user.role in ("Agent", "EscalationManager", "Lead")
+    is_emergency_bypass = is_staff and is_near_checkin
 
     if is_emergency_bypass:
         priority = "Urgent"
@@ -542,6 +1090,8 @@ def create_ticket(
             f"Tier-1 Emergency Bypass: effective deadline {deadline_hours:.1f}h <= {EMERGENCY_BYPASS_HOURS}h"
         )
         assigned_agent_id = DEFAULT_ESCALATION_MANAGER_ID
+    elif current_user.role == "Requester" and is_near_checkin:
+        routing_reason = "Requester ticket: near check-in, review recommended"
 
     new_ticket = Ticket(
         id=ticket_id,
@@ -662,14 +1212,16 @@ def create_ticket(
 @app.get("/api/tickets/{ticket_id}")
 def get_ticket_details(
     ticket_id: str,
+    response: Response = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
     Retrieves full ticket detail.
-    - If requester belongs to another agency -> 403 Forbidden.
+    - If requester belongs to another agency -> 404 Not Found (tenant isolation).
     - If requester belongs to same agency -> InternalNotes and side_conversations are withheld.
     - Staff members receive complete operations view.
+    - Sets ETag header for optimistic concurrency control.
     """
     ticket = db.query(Ticket).filter(Ticket.id == ticket_id).first()
     if not ticket:
@@ -677,7 +1229,10 @@ def get_ticket_details(
 
     # Access control
     if current_user.role == "Requester" and ticket.agency_id != current_user.agency_id:
-        raise HTTPException(status_code=403, detail="Forbidden: You do not have access to tickets from another agency")
+        raise HTTPException(status_code=404, detail="Ticket not found")
+
+    if response is not None:
+        response.headers["ETag"] = f'W/"{ticket.version}"'
 
     # Format messages
     messages = []
@@ -771,6 +1326,60 @@ def get_ticket_details(
     }
 
 
+@app.get("/api/tickets/{ticket_id}/audit-trail")
+def get_ticket_audit_trail(
+    ticket_id: str,
+    limit: int = Query(50, ge=1, le=500),
+    order: str = Query("desc", pattern="^(asc|desc)$"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Returns immutable audit trail history for a ticket.
+    Enforces multi-tenant isolation:
+    - Requesters can only access audit trails for tickets belonging to their agency (cross-agency -> 404).
+    - Internal staff operational actions and details are sanitized for requesters.
+    """
+    ticket = db.query(Ticket).filter(Ticket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+
+    if current_user.role == "Requester" and ticket.agency_id != current_user.agency_id:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+
+    query = db.query(AuditLog).filter(AuditLog.ticket_id == ticket_id)
+    if order == "asc":
+        query = query.order_by(AuditLog.created_at.asc(), AuditLog.id.asc())
+    else:
+        query = query.order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+
+    records = query.limit(limit).all()
+    results = []
+    for r in records:
+        try:
+            details_obj = json.loads(r.details) if r.details else {}
+        except Exception:
+            details_obj = {"raw": r.details}
+
+        if current_user.role == "Requester":
+            if r.action in ("internal_note_added", "bypass_escalated", "transfer"):
+                continue
+            if isinstance(details_obj, dict):
+                details_obj.pop("routing_reason", None)
+                details_obj.pop("internal", None)
+
+        results.append({
+            "id": r.id,
+            "ticket_id": r.ticket_id,
+            "actor_id": r.actor_id,
+            "action": r.action,
+            "details": details_obj,
+            "created_at": r.created_at.isoformat() if r.created_at else None
+        })
+
+    return results
+
+
 # ============================================================================
 # 3. TICKET ACTIONS (ASSIGN, STATUS, ESCALATE, TRANSFER)
 # ============================================================================
@@ -779,6 +1388,7 @@ def get_ticket_details(
 def assign_ticket(
     ticket_id: str,
     payload: TicketAssignSchema,
+    if_match: Optional[str] = Header(None, alias="If-Match"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -793,6 +1403,19 @@ def assign_ticket(
     target_agent = db.query(User).filter(User.id == payload.agent_id).first()
     if not target_agent or target_agent.role not in ["Agent", "Lead", "EscalationManager"]:
         raise HTTPException(status_code=400, detail="Target agent must be internal staff")
+
+    req_version = payload.version
+    if req_version is None and if_match is not None:
+        try:
+            req_version = int(if_match.strip().lstrip("W/").strip('"'))
+        except ValueError:
+            pass
+
+    if req_version is not None and ticket.version != req_version:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Conflict: Stale write. Ticket is at version {ticket.version}, expected {req_version}."
+        )
 
     old_agent = ticket.assigned_to
     current_version = ticket.version
@@ -818,6 +1441,8 @@ def assign_ticket(
             Ticket.status: new_status,
             Ticket.effective_deadline_at: ticket.effective_deadline_at,
             Ticket.priority_weight: ticket.priority_weight,
+            Ticket.queue_score: ticket.queue_score,
+            Ticket.score_computed_at: ticket.score_computed_at,
             Ticket.version: current_version + 1,
             Ticket.updated_at: now
         },
@@ -853,6 +1478,7 @@ def assign_ticket(
 @app.post("/api/tickets/{ticket_id}/unassign")
 def unassign_ticket(
     ticket_id: str,
+    if_match: Optional[str] = Header(None, alias="If-Match"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -863,6 +1489,17 @@ def unassign_ticket(
     ticket = db.query(Ticket).filter(Ticket.id == ticket_id).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
+
+    if if_match is not None:
+        try:
+            req_version = int(if_match.strip().lstrip("W/").strip('"'))
+            if ticket.version != req_version:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Conflict: Stale write. Ticket is at version {ticket.version}, expected {req_version}."
+                )
+        except ValueError:
+            pass
 
     old_agent = ticket.assigned_to
     current_version = ticket.version
@@ -883,6 +1520,8 @@ def unassign_ticket(
             Ticket.status: new_status,
             Ticket.effective_deadline_at: ticket.effective_deadline_at,
             Ticket.priority_weight: ticket.priority_weight,
+            Ticket.queue_score: ticket.queue_score,
+            Ticket.score_computed_at: ticket.score_computed_at,
             Ticket.version: current_version + 1,
             Ticket.updated_at: now
         },
@@ -919,6 +1558,7 @@ def unassign_ticket(
 def update_ticket_status(
     ticket_id: str,
     payload: TicketStatusUpdateSchema,
+    if_match: Optional[str] = Header(None, alias="If-Match"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -937,10 +1577,17 @@ def update_ticket_status(
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
 
-    if payload.version is not None and ticket.version != payload.version:
+    req_version = payload.version
+    if req_version is None and if_match is not None:
+        try:
+            req_version = int(if_match.strip().lstrip("W/").strip('"'))
+        except ValueError:
+            pass
+
+    if req_version is not None and ticket.version != req_version:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Conflict: Stale write. Ticket is at version {ticket.version}, expected {payload.version}."
+            detail=f"Conflict: Stale write. Ticket is at version {ticket.version}, expected {req_version}."
         )
 
     allowed = ALLOWED_STATUS_TRANSITIONS.get(ticket.status, [])
@@ -970,6 +1617,8 @@ def update_ticket_status(
             Ticket.priority: ticket.priority,
             Ticket.priority_weight: ticket.priority_weight,
             Ticket.effective_deadline_at: ticket.effective_deadline_at,
+            Ticket.queue_score: ticket.queue_score,
+            Ticket.score_computed_at: ticket.score_computed_at,
             Ticket.version: current_version + 1,
             Ticket.updated_at: now
         },
@@ -1017,6 +1666,7 @@ def update_ticket_status(
 def escalate_ticket(
     ticket_id: str,
     payload: TicketEscalateSchema,
+    if_match: Optional[str] = Header(None, alias="If-Match"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -1034,10 +1684,17 @@ def escalate_ticket(
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
 
-    if payload.version is not None and ticket.version != payload.version:
+    req_version = payload.version
+    if req_version is None and if_match is not None:
+        try:
+            req_version = int(if_match.strip().lstrip("W/").strip('"'))
+        except ValueError:
+            pass
+
+    if req_version is not None and ticket.version != req_version:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Conflict: Stale write. Ticket is at version {ticket.version}, expected {payload.version}."
+            detail=f"Conflict: Stale write. Ticket is at version {ticket.version}, expected {req_version}."
         )
 
     allowed = ALLOWED_STATUS_TRANSITIONS.get(ticket.status, [])
@@ -1072,6 +1729,8 @@ def escalate_ticket(
             Ticket.assigned_to: DEFAULT_ESCALATION_MANAGER_ID,
             Ticket.routing_reason: routing_reason,
             Ticket.effective_deadline_at: ticket.effective_deadline_at,
+            Ticket.queue_score: ticket.queue_score,
+            Ticket.score_computed_at: ticket.score_computed_at,
             Ticket.version: current_version + 1,
             Ticket.updated_at: now
         },
@@ -1120,6 +1779,7 @@ def escalate_ticket(
 def transfer_ticket(
     ticket_id: str,
     payload: TicketTransferSchema,
+    if_match: Optional[str] = Header(None, alias="If-Match"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -1141,14 +1801,21 @@ def transfer_ticket(
     if not target_agent or target_agent.role not in ["Agent", "Lead", "EscalationManager"]:
         raise HTTPException(status_code=400, detail="Target agent must be internal staff")
 
-    old_agent = ticket.assigned_to
-    current_version = ticket.version
+    req_version = payload.version
+    if req_version is None and if_match is not None:
+        try:
+            req_version = int(if_match.strip().lstrip("W/").strip('"'))
+        except ValueError:
+            pass
 
-    if payload.version is not None and ticket.version != payload.version:
+    if req_version is not None and ticket.version != req_version:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Conflict: Stale write. Ticket is at version {ticket.version}, expected {payload.version}."
+            detail=f"Conflict: Stale write. Ticket is at version {ticket.version}, expected {req_version}."
         )
+
+    old_agent = ticket.assigned_to
+    current_version = ticket.version
 
     routing_reason = f"Transferred from {old_agent} to {payload.target_agent_id}"
     now = datetime.now(timezone.utc)
@@ -1166,6 +1833,8 @@ def transfer_ticket(
             Ticket.routing_reason: routing_reason,
             Ticket.effective_deadline_at: ticket.effective_deadline_at,
             Ticket.priority_weight: ticket.priority_weight,
+            Ticket.queue_score: ticket.queue_score,
+            Ticket.score_computed_at: ticket.score_computed_at,
             Ticket.version: current_version + 1,
             Ticket.updated_at: now
         },
@@ -1216,6 +1885,214 @@ def transfer_ticket(
 
 
 # ============================================================================
+# 3.1 BULK TICKET OPERATIONS
+# ============================================================================
+
+@app.post("/api/tickets/bulk-assign")
+def bulk_assign_tickets(
+    payload: BulkAssignRequestSchema,
+    response: Response,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Atomically bulk-assigns multiple operations tickets to a designated internal staff agent.
+    Restricted to internal staff (Lead, EscalationManager, Agent). Requesters receive 403.
+    Emits outbox events and audit logs for each modified ticket.
+    Supports idempotent execution via Idempotency-Key.
+    """
+    if current_user.role == "Requester":
+        raise HTTPException(status_code=403, detail="Forbidden: Requesters cannot bulk-assign tickets")
+
+    payload_hash = hashlib.sha256(payload.model_dump_json().encode("utf-8")).hexdigest()
+    if idempotency_key:
+        record_id = f"{current_user.id}:bulk-assign:{idempotency_key}"
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=IDEMPOTENCY_TTL_HOURS)
+        existing_record = db.query(IdempotencyRecord).filter(IdempotencyRecord.id == record_id).first()
+        if existing_record:
+            rec_created = to_utc_aware(existing_record.created_at)
+            if rec_created and rec_created < cutoff:
+                db.delete(existing_record)
+                db.commit()
+            else:
+                if existing_record.request_hash and existing_record.request_hash != payload_hash:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Conflict: Idempotency-Key was already used with a different request payload."
+                    )
+                response.headers["Idempotent-Replay"] = "true"
+                return json.loads(existing_record.response_json)
+
+    target_agent = db.query(User).filter(User.id == payload.agent_id).first()
+    if not target_agent or target_agent.role not in ["Agent", "Lead", "EscalationManager"]:
+        raise HTTPException(status_code=400, detail="Target agent must be internal staff")
+
+    tickets = db.query(Ticket).filter(Ticket.id.in_(payload.ticket_ids)).all()
+    if not tickets:
+        raise HTTPException(status_code=404, detail="No matching tickets found for bulk assignment")
+
+    now = datetime.now(timezone.utc)
+    assigned_ids = []
+
+    for ticket in tickets:
+        old_agent = ticket.assigned_to
+        new_status = "Open" if ticket.status == "New" else ticket.status
+        ticket.assigned_to = payload.agent_id
+        ticket.status = new_status
+        ticket.version = (ticket.version or 1) + 1
+        ticket.updated_at = now
+
+        agency_tier = ticket.agency.tier if ticket.agency else None
+        compute_ticket_urgency_fields(ticket, agency_tier=agency_tier, now=now)
+
+        emit_outbox_event(
+            db=db,
+            event_type="ticket.assigned",
+            ticket_id=ticket.id,
+            agency_id=ticket.agency_id,
+            visibility="public",
+            payload={"ticket_id": ticket.id, "assigned_to": payload.agent_id, "bulk": True}
+        )
+        record_audit_log(
+            db=db,
+            ticket_id=ticket.id,
+            actor_id=current_user.id,
+            action="ticket.bulk_assigned",
+            details={"assigned_to": payload.agent_id, "previous_agent": old_agent}
+        )
+        assigned_ids.append(ticket.id)
+
+    result_data = {
+        "status": "success",
+        "total_requested": len(payload.ticket_ids),
+        "total_assigned": len(assigned_ids),
+        "agent_id": payload.agent_id,
+        "assigned_ticket_ids": assigned_ids
+    }
+
+    if idempotency_key:
+        idem_entry = IdempotencyRecord(
+            id=f"{current_user.id}:bulk-assign:{idempotency_key}",
+            user_id=current_user.id,
+            key=idempotency_key,
+            ticket_id=assigned_ids[0] if assigned_ids else "",
+            response_json=json.dumps(result_data),
+            request_hash=payload_hash
+        )
+        db.add(idem_entry)
+
+    db.commit()
+
+    return result_data
+
+
+@app.post("/api/tickets/bulk-status")
+def bulk_update_status(
+    payload: BulkStatusUpdateSchema,
+    response: Response,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Bulk updates status across multiple tickets.
+    Enforces ALLOWED_STATUS_TRANSITIONS per ticket.
+    Reports succeeded count and detailed reasons for skipped/invalid transitions.
+    Supports idempotent execution via Idempotency-Key.
+    """
+    if current_user.role == "Requester":
+        raise HTTPException(status_code=403, detail="Forbidden: Requesters cannot update ticket status")
+
+    payload_hash = hashlib.sha256(payload.model_dump_json().encode("utf-8")).hexdigest()
+    if idempotency_key:
+        record_id = f"{current_user.id}:bulk-status:{idempotency_key}"
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=IDEMPOTENCY_TTL_HOURS)
+        existing_record = db.query(IdempotencyRecord).filter(IdempotencyRecord.id == record_id).first()
+        if existing_record:
+            rec_created = to_utc_aware(existing_record.created_at)
+            if rec_created and rec_created < cutoff:
+                db.delete(existing_record)
+                db.commit()
+            else:
+                if existing_record.request_hash and existing_record.request_hash != payload_hash:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Conflict: Idempotency-Key was already used with a different request payload."
+                    )
+                response.headers["Idempotent-Replay"] = "true"
+                return json.loads(existing_record.response_json)
+
+    tickets = db.query(Ticket).filter(Ticket.id.in_(payload.ticket_ids)).all()
+    if not tickets:
+        raise HTTPException(status_code=404, detail="No matching tickets found")
+
+    now = datetime.now(timezone.utc)
+    succeeded = []
+    failed = []
+
+    for ticket in tickets:
+        allowed = ALLOWED_STATUS_TRANSITIONS.get(ticket.status, [])
+        if payload.status != ticket.status and payload.status not in allowed:
+            failed.append({
+                "ticket_id": ticket.id,
+                "current_status": ticket.status,
+                "reason": f"Invalid transition from '{ticket.status}' to '{payload.status}'"
+            })
+            continue
+
+        old_status = ticket.status
+        ticket.status = payload.status
+        ticket.version = (ticket.version or 1) + 1
+        ticket.updated_at = now
+
+        agency_tier = ticket.agency.tier if ticket.agency else None
+        compute_ticket_urgency_fields(ticket, agency_tier=agency_tier, now=now)
+
+        emit_outbox_event(
+            db=db,
+            event_type="ticket.status_changed",
+            ticket_id=ticket.id,
+            agency_id=ticket.agency_id,
+            visibility="public",
+            payload={"ticket_id": ticket.id, "old_status": old_status, "new_status": payload.status, "bulk": True}
+        )
+        record_audit_log(
+            db=db,
+            ticket_id=ticket.id,
+            actor_id=current_user.id,
+            action="ticket.bulk_status_changed",
+            details={"old_status": old_status, "new_status": payload.status}
+        )
+        succeeded.append(ticket.id)
+
+    result_data = {
+        "status": "partial_success" if failed else "success",
+        "total_requested": len(payload.ticket_ids),
+        "total_succeeded": len(succeeded),
+        "total_failed": len(failed),
+        "target_status": payload.status,
+        "succeeded_ticket_ids": succeeded,
+        "failed_details": failed
+    }
+
+    if idempotency_key:
+        idem_entry = IdempotencyRecord(
+            id=f"{current_user.id}:bulk-status:{idempotency_key}",
+            user_id=current_user.id,
+            key=idempotency_key,
+            ticket_id=succeeded[0] if succeeded else (payload.ticket_ids[0] if payload.ticket_ids else ""),
+            response_json=json.dumps(result_data),
+            request_hash=payload_hash
+        )
+        db.add(idem_entry)
+
+    db.commit()
+
+    return result_data
+
+
+# ============================================================================
 # 4. MESSAGES & NOTES ENDPOINTS
 # ============================================================================
 
@@ -1238,7 +2115,7 @@ def post_ticket_message(
 
     if current_user.role == "Requester":
         if ticket.agency_id != current_user.agency_id:
-            raise HTTPException(status_code=403, detail="Forbidden: You do not have access to this ticket")
+            raise HTTPException(status_code=404, detail="Ticket not found")
         if payload.message_type == "InternalNote":
             raise HTTPException(status_code=403, detail="Forbidden: Agency requesters cannot post internal notes")
 
@@ -1557,6 +2434,53 @@ def get_top_themes(
 
 
 # ============================================================================
+# 12. AGENCY MANAGEMENT & TIER UPDATES
+# ============================================================================
+
+@app.patch("/api/agencies/{agency_id}/tier")
+@app.put("/api/agencies/{agency_id}/tier")
+def update_agency_tier_endpoint(
+    agency_id: str,
+    payload: AgencyTierUpdateSchema,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Updates an agency's tier (standard, gold, platinum) and immediately recomputes
+    queue_score for all active tickets belonging to that agency.
+    """
+    if current_user.role not in ["Lead", "EscalationManager"]:
+        raise HTTPException(status_code=403, detail="Forbidden: Only Lead or EscalationManager can update agency tier")
+
+    agency = db.query(Agency).filter(Agency.id == agency_id).first()
+    if not agency:
+        raise HTTPException(status_code=404, detail="Agency not found")
+
+    normalized_tier = payload.tier.lower().strip()
+    if normalized_tier not in ["platinum", "gold", "standard"]:
+        raise HTTPException(status_code=400, detail="Invalid agency tier. Allowed: standard, gold, platinum")
+
+    agency.tier = normalized_tier
+    now = datetime.now(timezone.utc)
+
+    # Recompute stored urgency fields for all active tickets belonging to this agency
+    active_tickets = db.query(Ticket).filter(
+        Ticket.agency_id == agency_id,
+        Ticket.status.in_(["New", "Open", "Pending", "Escalated"])
+    ).all()
+    for t in active_tickets:
+        compute_ticket_urgency_fields(t, agency_tier=normalized_tier, now=now)
+
+    db.commit()
+    return {
+        "status": "success",
+        "agency_id": agency_id,
+        "tier": normalized_tier,
+        "tickets_updated": len(active_tickets)
+    }
+
+
+# ============================================================================
 # 13. UNCAPPED OPS DATA EXPORT (MVP-6)
 # ============================================================================
 
@@ -1634,7 +2558,20 @@ def export_tickets_csv(
                 pass
 
     try:
-        query = db.query(Ticket)
+        # Select only exported columns instead of querying full ORM models
+        query = db.query(
+            Ticket.id,
+            Ticket.tboh_id,
+            Ticket.agency_id,
+            Ticket.title,
+            Ticket.intent,
+            Ticket.priority,
+            Ticket.status,
+            Ticket.check_in_date,
+            Ticket.lcd_date,
+            Ticket.assigned_to,
+            Ticket.created_at
+        )
         if status:
             query = query.filter(Ticket.status == status)
         if agency_id:
@@ -1645,7 +2582,7 @@ def export_tickets_csv(
             query = query.filter(Ticket.created_at <= to_date)
 
         if cursor:
-            cursor_ticket = db.query(Ticket).filter(Ticket.id == cursor).first()
+            cursor_ticket = db.query(Ticket.created_at, Ticket.id).filter(Ticket.id == cursor).first()
             if not cursor_ticket:
                 raise HTTPException(status_code=404, detail=f"Cursor ticket '{cursor}' not found")
             query = query.filter(
@@ -1686,23 +2623,23 @@ def export_tickets_csv(
             output.seek(0)
             output.truncate(0)
 
-            # Stream strictly via yield_per(500) to keep memory footprint constant
+            # Stream strictly via yield_per(500) with scalar tuples to keep memory footprint constant
             stream_delay = float(os.environ.get("CSV_EXPORT_STREAM_DELAY", "0"))
-            for ticket in query.limit(effective_limit).yield_per(500):
+            for row in query.limit(effective_limit).yield_per(500):
                 if stream_delay > 0:
                     time.sleep(stream_delay)
                 writer.writerow([
-                    sanitize_csv_cell(ticket.id),
-                    sanitize_csv_cell(ticket.tboh_id),
-                    sanitize_csv_cell(ticket.agency_id),
-                    sanitize_csv_cell(ticket.title),
-                    sanitize_csv_cell(ticket.intent or ""),
-                    sanitize_csv_cell(ticket.priority),
-                    sanitize_csv_cell(ticket.status),
-                    sanitize_csv_cell(ticket.check_in_date.isoformat() if ticket.check_in_date else ""),
-                    sanitize_csv_cell(ticket.lcd_date.isoformat() if ticket.lcd_date else ""),
-                    sanitize_csv_cell(ticket.assigned_to or ""),
-                    sanitize_csv_cell(ticket.created_at.isoformat() if ticket.created_at else "")
+                    sanitize_csv_cell(row.id),
+                    sanitize_csv_cell(row.tboh_id),
+                    sanitize_csv_cell(row.agency_id),
+                    sanitize_csv_cell(row.title),
+                    sanitize_csv_cell(row.intent or ""),
+                    sanitize_csv_cell(row.priority),
+                    sanitize_csv_cell(row.status),
+                    sanitize_csv_cell(row.check_in_date.isoformat() if row.check_in_date else ""),
+                    sanitize_csv_cell(row.lcd_date.isoformat() if row.lcd_date else ""),
+                    sanitize_csv_cell(row.assigned_to or ""),
+                    sanitize_csv_cell(row.created_at.isoformat() if row.created_at else "")
                 ])
                 yield output.getvalue()
                 output.seek(0)
@@ -1724,4 +2661,138 @@ def export_tickets_csv(
         media_type="text/csv",
         background=BackgroundTask(release_semaphore)
     )
+
+
+# ============================================================================
+# 14. ENTERPRISE OUTBOX DEAD-LETTER QUEUE (DLQ) MANAGEMENT
+# ============================================================================
+
+@app.get("/api/admin/outbox/dead-letter", response_model=DeadLetterListResponseSchema)
+def list_dead_letter_events(
+    limit: int = Query(50, ge=1, le=200, description="Max dead-letter events to return"),
+    offset: int = Query(0, ge=0, description="Offset for pagination"),
+    event_type: Optional[str] = Query(None, description="Optional filter by event_type"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Lists outbox events that have failed maximum retries and entered dead_letter status.
+    Strictly restricted to Leads.
+    """
+    if current_user.role != "Lead":
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Only Leads can inspect the outbox dead-letter queue"
+        )
+
+    query = db.query(EventOutbox).filter(EventOutbox.status == "dead_letter")
+    if event_type:
+        query = query.filter(EventOutbox.event_type == event_type)
+
+    total = query.count()
+    events_raw = query.order_by(EventOutbox.created_at.desc()).offset(offset).limit(limit).all()
+
+    formatted_events = []
+    for ev in events_raw:
+        try:
+            payload = json.loads(ev.payload_json) if ev.payload_json else {}
+        except Exception:
+            payload = {"raw": ev.payload_json}
+
+        formatted_events.append(
+            DeadLetterEventSchema(
+                id=ev.id,
+                event_type=ev.event_type,
+                ticket_id=ev.ticket_id,
+                agency_id=ev.agency_id,
+                visibility=ev.visibility,
+                payload=payload,
+                created_at=ev.created_at,
+                delivered_at=ev.delivered_at,
+                status=ev.status,
+                retry_count=ev.retry_count,
+                last_error=ev.last_error
+            )
+        )
+
+    return DeadLetterListResponseSchema(events=formatted_events, total=total)
+
+
+@app.post("/api/admin/outbox/retry/{event_id}", response_model=DeadLetterRetryResponseSchema)
+def retry_dead_letter_event(
+    event_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Re-queues a dead-lettered outbox event by resetting its status to 'pending' and clearing retry count.
+    Strictly restricted to Leads.
+    """
+    if current_user.role != "Lead":
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Only Leads can retry outbox events"
+        )
+
+    event = db.query(EventOutbox).filter(EventOutbox.id == event_id).first()
+    if not event:
+        raise HTTPException(status_code=404, detail=f"Outbox event '{event_id}' not found")
+
+    event.status = "pending"
+    event.retry_count = 0
+    event.last_error = None
+
+    record_audit_log(
+        db,
+        ticket_id=event.ticket_id,
+        actor_id=current_user.id,
+        action="outbox_event_retried",
+        details={"event_id": event.id, "event_type": event.event_type}
+    )
+    db.commit()
+
+    return DeadLetterRetryResponseSchema(
+        id=event.id,
+        status="pending",
+        retry_count=0,
+        message="Event re-queued for delivery"
+    )
+
+
+@app.post("/api/admin/outbox/retry-all")
+def retry_all_dead_letter_events(
+    event_type: Optional[str] = Query(None, description="Optional filter by event_type"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Bulk re-queues all dead-lettered outbox events.
+    Strictly restricted to Leads.
+    """
+    if current_user.role != "Lead":
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Only Leads can retry outbox events"
+        )
+
+    query = db.query(EventOutbox).filter(EventOutbox.status == "dead_letter")
+    if event_type:
+        query = query.filter(EventOutbox.event_type == event_type)
+
+    dead_events = query.all()
+    count = len(dead_events)
+
+    for ev in dead_events:
+        ev.status = "pending"
+        ev.retry_count = 0
+        ev.last_error = None
+
+    if count > 0:
+        db.commit()
+
+    return {
+        "retried_count": count,
+        "message": f"Successfully re-queued {count} dead-letter events for delivery"
+    }
+
 

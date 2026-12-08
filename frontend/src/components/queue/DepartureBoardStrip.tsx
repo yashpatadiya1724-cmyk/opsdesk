@@ -96,7 +96,7 @@ export function DepartureBoardStrip({
   return (
     <div
       className={cn(
-        "bg-[#07151D] border border-[#16384C] rounded-[24px] p-4 text-[#A8C7DC] shadow-md font-mono-numbers flex flex-col gap-3 select-none",
+        "bg-[#07151D] border border-[#16384C] rounded-[24px] p-4 text-[#A8C7DC] shadow-md font-mono-numbers flex flex-col gap-3 select-none overflow-hidden",
         className
       )}
       aria-label="Dispatch Departure Board"
@@ -109,12 +109,12 @@ export function DepartureBoardStrip({
             <Plane className="w-3.5 h-3.5 rotate-45 text-departure-amber" />
             DISPATCH DEPARTURE BOARD
           </span>
-          <span className="hidden sm:inline-block text-[#3B647E]">|</span>
-          <span className="hidden sm:inline-block text-[10px] text-[#63879F]">
+          <span className="hidden sm:inline-block text-[#93B5CB]">|</span>
+          <span className="hidden sm:inline-block text-[10px] text-[#A0C4DC]">
             TOP 5 URGENT CHECK-INS
           </span>
         </div>
-        <div className="flex items-center gap-2 text-[10px] text-[#4E7792]">
+        <div className="hidden sm:flex items-center gap-2 text-[10px] text-[#A0C4DC]">
           <span>OPS MISSION CONTROL</span>
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping shrink-0" />
         </div>
@@ -227,7 +227,7 @@ export function DepartureBoardStrip({
                     isBreached
                       ? "bg-rose-950/60 text-rose-300 border-rose-800"
                       : isAtRisk
-                      ? "bg-amber-950/60 text-amber-300 border-amber-800"
+                      ? "bg-amber-950/80 text-amber-200 border-amber-700"
                       : "bg-[#0B212E] text-departure-amber border-[#1D445C]"
                   )}
                 >

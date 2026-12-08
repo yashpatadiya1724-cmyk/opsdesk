@@ -27,6 +27,7 @@ import {
   TransferModal,
   BugLinkModal,
   SupplierThreadModal,
+  AuditTrailModal,
 } from "@/components/ticket";
 import { cn } from "@/lib/utils";
 
@@ -71,6 +72,8 @@ export default function TicketDetailPage() {
 
   const [supplierModalOpen, setSupplierModalOpen] = useState(false);
   const [creatingSupplierThread, setCreatingSupplierThread] = useState(false);
+
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
 
   // Resilient polling refs & AbortController (M4 load hardening)
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -181,10 +184,44 @@ export default function TicketDetailPage() {
     };
   }, [loadTicket]);
 
+  // Real-time Server-Sent Events (SSE) listener for instant 0ms ticket detail updates
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof EventSource === "undefined") return;
+
+    const token = localStorage.getItem("opsdesk_token");
+    const query = token
+      ? `?token=${encodeURIComponent(token)}`
+      : `?user_id=${encodeURIComponent(currentUser.id)}`;
+    const eventSource = new EventSource(`/api/events/stream${query}`);
+
+    const handleTicketEvent = (e: MessageEvent) => {
+      try {
+        const payload = JSON.parse(e.data);
+        if (payload.ticket_id === ticketId) {
+          loadTicket(true);
+        }
+      } catch {
+        loadTicket(true);
+      }
+    };
+
+    eventSource.addEventListener("ticket.assigned", handleTicketEvent);
+    eventSource.addEventListener("ticket.unassigned", handleTicketEvent);
+    eventSource.addEventListener("ticket.status_changed", handleTicketEvent);
+    eventSource.addEventListener("ticket.escalated", handleTicketEvent);
+    eventSource.addEventListener("ticket.transferred", handleTicketEvent);
+    eventSource.addEventListener("message.created", handleTicketEvent);
+    eventSource.addEventListener("side_thread.message_created", handleTicketEvent);
+
+    return () => {
+      eventSource.close();
+    };
+  }, [currentUser.id, ticketId, loadTicket]);
+
   // Actions
   const handleClaim = async () => {
     try {
-      await assignTicket(ticketId, currentUser.id, currentUser.id);
+      await assignTicket(ticketId, currentUser.id, currentUser.id, ticket?.version);
       showToast("Ticket claimed and assigned to your queue", "success");
       loadTicket();
     } catch (err: unknown) {
@@ -194,7 +231,7 @@ export default function TicketDetailPage() {
 
   const handleUnassign = async () => {
     try {
-      await unassignTicket(ticketId, currentUser.id);
+      await unassignTicket(ticketId, currentUser.id, ticket?.version);
       showToast("Ticket unassigned and returned to triage queue", "info");
       loadTicket();
     } catch (err: unknown) {
@@ -204,7 +241,7 @@ export default function TicketDetailPage() {
 
   const handleStatusChange = async (newStatus: string) => {
     try {
-      await updateTicketStatus(ticketId, newStatus, currentUser.id);
+      await updateTicketStatus(ticketId, newStatus, currentUser.id, ticket?.version);
       showToast(`Status updated to ${newStatus}`, "info");
       loadTicket();
     } catch (err: unknown) {
@@ -215,7 +252,7 @@ export default function TicketDetailPage() {
   const handleEscalateConfirm = async (reason: string) => {
     setEscalating(true);
     try {
-      await escalateTicket(ticketId, reason, currentUser.id);
+      await escalateTicket(ticketId, reason, currentUser.id, ticket?.version);
       setEscalateModalOpen(false);
       setEscalatedSuccess(true);
       setTimeout(() => setEscalatedSuccess(false), 3500);
@@ -231,7 +268,7 @@ export default function TicketDetailPage() {
   const handleTransferConfirm = async (targetAgentId: string, reason: string) => {
     setTransferring(true);
     try {
-      await transferTicket(ticketId, targetAgentId, reason, currentUser.id);
+      await transferTicket(ticketId, targetAgentId, reason, currentUser.id, ticket?.version);
       setTransferModalOpen(false);
       showToast(
         `Ticket transferred to ${targetAgentId} (supplier thread recipients preserved)`,
@@ -365,6 +402,7 @@ export default function TicketDetailPage() {
         onStatusChange={handleStatusChange}
         onOpenEscalate={() => setEscalateModalOpen(true)}
         onOpenTransfer={() => setTransferModalOpen(true)}
+        onOpenAudit={() => setAuditModalOpen(true)}
         escalatedSuccess={escalatedSuccess}
       />
 
@@ -533,6 +571,12 @@ export default function TicketDetailPage() {
         onClose={() => setSupplierModalOpen(false)}
         onConfirm={handleCreateSupplierThread}
         loading={creatingSupplierThread}
+      />
+
+      <AuditTrailModal
+        isOpen={auditModalOpen}
+        onClose={() => setAuditModalOpen(false)}
+        ticketId={ticketId}
       />
     </div>
   );

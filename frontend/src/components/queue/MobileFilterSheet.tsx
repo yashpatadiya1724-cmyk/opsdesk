@@ -38,18 +38,30 @@ export function MobileFilterSheet({
   hasActiveFilters,
   onClearFilters,
 }: MobileFilterSheetProps) {
-  // Lock body scroll when open
+  const previousActiveElementRef = React.useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      previousActiveElementRef.current = document.activeElement as HTMLElement | null;
+    }
+  }, [isOpen]);
+
+  // Lock body scroll when open and handle Escape key with focus restoration
   useEffect(() => {
     if (!isOpen) return;
     const origOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        onClose();
+        previousActiveElementRef.current?.focus();
+      }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       document.body.style.overflow = origOverflow;
       window.removeEventListener("keydown", handleKeyDown);
+      previousActiveElementRef.current?.focus();
     };
   }, [isOpen, onClose]);
 
@@ -110,7 +122,7 @@ export function MobileFilterSheet({
               Filter Queue
             </h3>
             {hasActiveFilters && (
-              <span className="text-[11px] font-medium text-brand-700 bg-brand-50 px-2 py-0.5 rounded-full">
+              <span className="text-[11px] font-medium text-brand-700 dark:text-amber-200 bg-brand-50 dark:bg-amber-950/40 px-2 py-0.5 rounded-full">
                 Active
               </span>
             )}
@@ -127,10 +139,11 @@ export function MobileFilterSheet({
 
         {/* Search */}
         <div>
-          <label className="text-caption font-medium text-content-secondary mb-1 block">
+          <label htmlFor="mobile-filter-search" className="text-caption font-medium text-content-secondary mb-1 block">
             Search
           </label>
           <Input
+            id="mobile-filter-search"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             placeholder="Search TBOH, TCK-ID, keyword..."
@@ -151,10 +164,11 @@ export function MobileFilterSheet({
 
         {/* Intent */}
         <div>
-          <label className="text-caption font-medium text-content-secondary mb-1 block">
+          <label htmlFor="mobile-filter-intent" className="text-caption font-medium text-content-secondary mb-1 block">
             Intent Category
           </label>
           <Select
+            id="mobile-filter-intent"
             value={intentFilter}
             onChange={(e) => onIntentChange(e.target.value)}
             options={intentOptions}
@@ -163,10 +177,11 @@ export function MobileFilterSheet({
 
         {/* Priority */}
         <div>
-          <label className="text-caption font-medium text-content-secondary mb-1 block">
+          <label htmlFor="mobile-filter-priority" className="text-caption font-medium text-content-secondary mb-1 block">
             Priority
           </label>
           <Select
+            id="mobile-filter-priority"
             value={priorityFilter}
             onChange={(e) => onPriorityChange(e.target.value)}
             options={priorityOptions}
@@ -175,10 +190,11 @@ export function MobileFilterSheet({
 
         {/* Status */}
         <div>
-          <label className="text-caption font-medium text-content-secondary mb-1 block">
+          <label htmlFor="mobile-filter-status" className="text-caption font-medium text-content-secondary mb-1 block">
             Status
           </label>
           <Select
+            id="mobile-filter-status"
             value={statusFilter}
             onChange={(e) => onStatusChange(e.target.value)}
             options={statusOptions}
