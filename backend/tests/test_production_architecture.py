@@ -734,7 +734,7 @@ def test_sse_last_event_id_replay_and_tenant_isolation(client, db_session):
         agency_id="AGY-001",
         visibility="public",
         payload_json=json.dumps({"seq": 0}),
-        created_at=now - timedelta(seconds=30),
+        created_at=now + timedelta(seconds=10),
     )
     missed_public_agy1 = EventOutbox(
         id="EVT-SSE-MISS-001",
@@ -743,7 +743,7 @@ def test_sse_last_event_id_replay_and_tenant_isolation(client, db_session):
         agency_id="AGY-001",
         visibility="public",
         payload_json=json.dumps({"seq": 1}),
-        created_at=now - timedelta(seconds=20),
+        created_at=now + timedelta(seconds=20),
     )
     missed_internal_agy1 = EventOutbox(
         id="EVT-SSE-MISS-002",
@@ -752,7 +752,7 @@ def test_sse_last_event_id_replay_and_tenant_isolation(client, db_session):
         agency_id="AGY-001",
         visibility="internal",
         payload_json=json.dumps({"seq": 2, "secret": "staff-only"}),
-        created_at=now - timedelta(seconds=10),
+        created_at=now + timedelta(seconds=30),
     )
     missed_public_agy2 = EventOutbox(
         id="EVT-SSE-MISS-003",
@@ -761,7 +761,7 @@ def test_sse_last_event_id_replay_and_tenant_isolation(client, db_session):
         agency_id="AGY-002",
         visibility="public",
         payload_json=json.dumps({"seq": 3}),
-        created_at=now - timedelta(seconds=5),
+        created_at=now + timedelta(seconds=40),
     )
     db_session.add_all([anchor, missed_public_agy1, missed_internal_agy1, missed_public_agy2])
     db_session.commit()
@@ -777,8 +777,8 @@ def test_sse_last_event_id_replay_and_tenant_isolation(client, db_session):
         for line in resp.iter_lines():
             if line:
                 staff_lines.append(line)
-            if len(staff_lines) >= 12:
-                break
+                if line == ": keepalive" or len(staff_lines) >= 30:
+                    break
         joined_staff = "\n".join(staff_lines)
         assert "id: EVT-SSE-MISS-001" in joined_staff
         assert "id: EVT-SSE-MISS-002" in joined_staff
@@ -795,9 +795,8 @@ def test_sse_last_event_id_replay_and_tenant_isolation(client, db_session):
         for line in resp_req.iter_lines():
             if line:
                 req_lines.append(line)
-            # connected (2) + retry (1) + 1 replayed event (3) = 6, plus keepalive
-            if len(req_lines) >= 7:
-                break
+                if line == ": keepalive" or len(req_lines) >= 20:
+                    break
         joined_req = "\n".join(req_lines)
         assert "id: EVT-SSE-MISS-001" in joined_req
         assert "EVT-SSE-MISS-002" not in joined_req
