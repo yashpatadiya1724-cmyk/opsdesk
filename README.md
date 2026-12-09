@@ -8,6 +8,14 @@ Designed specifically for travel consolidators, online travel agencies (OTAs), a
 
 ---
 
+## 🎬 Product Demo
+
+[![OpsDesk Launch Video](docs/media/opsdesk-demo.jpg)](docs/media/opsdesk-demo.mp4)
+
+> [Watch the 20s OpsDesk Launch Video (MP4)](docs/media/opsdesk-demo.mp4) · [Watch the 5-Minute Story Walkthrough (MP4)](docs/media/opsdesk-story-5min.mp4)
+
+---
+
 ## 🌟 Core Value Propositions
 
 - **First-Class TBOH Linkage:** Instantly correlates past contacts sharing the same TBO Booking Reference (`TBOH_ID`) without requiring manual lookups or external third-party add-ons.
